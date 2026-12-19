@@ -376,7 +376,7 @@ export function LiveStreamPanel() {
           /* Grid lines */
           ctx.strokeStyle = gridColor;
           ctx.lineWidth = 1;
-          ctx.font = "500 10.5px ui-monospace, SFMono-Regular, monospace";
+          ctx.font = '500 10.5px "Monoplex CJK Nerd Font", ui-monospace, monospace';
           ctx.fillStyle = textColor;
           ctx.textAlign = "right";
           ctx.textBaseline = "middle";

@@ -3,6 +3,10 @@
 [data-theme="dark"] {
   color-scheme: dark;
 
+  --font-space: "IBM Plex Sans KR", "Pretendard", "Noto Sans CJK KR", sans-serif;
+  --font-ibm-plex-kr: "IBM Plex Sans KR", "Pretendard", "Noto Sans CJK KR", sans-serif;
+  --font-fira: "Monoplex CJK Nerd Font", "Hack", "Noto Sans Mono CJK KR", ui-monospace, monospace;
+
   --bg-base: #080612;
   --bg-grad-a: #120d26;
   --bg-grad-b: #080612;
@@ -213,7 +217,7 @@ body {
   min-height: 100%;
   background: linear-gradient(180deg, var(--bg-grad-a) 0%, var(--bg-grad-b) 100%);
   color: var(--fg);
-  font-family: var(--font-space), var(--font-ibm-plex-kr), "IBM Plex Sans", "Noto Sans KR", sans-serif;
+  font-family: var(--font-ibm-plex-kr), "IBM Plex Sans KR", "Pretendard", "Noto Sans CJK KR", sans-serif;
   transition: background 0.45s ease, color 0.35s ease;
 }
 
