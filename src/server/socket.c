@@ -1,5 +1,6 @@
 #include "logana/server.h"
 #include "logana/logana.h"
+#include "logana/stream_hub.h"
 
 #include <cjson/cJSON.h>
 #include <cwist/core/mem/alloc.h>
@@ -14,6 +15,93 @@
 #include <unistd.h>
 
 static logana_engine_t *g_engine = NULL;
+static logana_stream_hub_t g_stream_hub;
+
+static char *logana_cjson_to_string(cJSON *json);
+static void logana_send_json(cwist_http_response *res, cwist_http_status_t status, char *json);
+static void logana_send_error(cwist_http_response *res, cwist_http_status_t status, const char *message);
+
+static uint16_t logana_env_port(const char *name, uint16_t fallback) {
+    const char *raw = getenv(name);
+    if (!raw || !*raw) return fallback;
+    int val = atoi(raw);
+    if (val <= 0 || val > 65535) return fallback;
+    return (uint16_t)val;
+}
+
+static logana_stream_format_t logana_format_from_http(cwist_http_request *req) {
+    char *ct = req && req->headers ? cwist_http_header_get(req->headers, "Content-Type") : NULL;
+    if (ct) {
+        if (strstr(ct, "xml")) return LOGANA_FMT_XML;
+        if (strstr(ct, "protobuf") || strstr(ct, "octet-stream")) return LOGANA_FMT_PROTOBUF;
+        if (strstr(ct, "json")) return LOGANA_FMT_JSON;
+        if (strstr(ct, "text/plain")) return LOGANA_FMT_AUTO;
+    }
+    return LOGANA_FMT_AUTO;
+}
+
+static void logana_handle_stream_stats(cwist_http_request *req, cwist_http_response *res) {
+    (void)req;
+    char *json = logana_stream_hub_stats_json(&g_stream_hub);
+    if (!json) {
+        logana_send_error(res, CWIST_HTTP_INTERNAL_ERROR, "oom");
+        return;
+    }
+    logana_send_json(res, CWIST_HTTP_OK, json);
+}
+
+static void logana_handle_stream_ingest(cwist_http_request *req, cwist_http_response *res) {
+    if (!req->body || !req->body->data || req->body->size == 0) {
+        logana_send_error(res, CWIST_HTTP_BAD_REQUEST, "empty body");
+        return;
+    }
+
+    const uint8_t *data = (const uint8_t *)req->body->data;
+    size_t len = req->body->size;
+    logana_stream_format_t hint = logana_format_from_http(req);
+    size_t ingested = 0;
+
+    if (hint == LOGANA_FMT_PROTOBUF) {
+        if (logana_stream_hub_ingest(&g_stream_hub, LOGANA_TRANSPORT_HTTP, hint, data, len, NULL) == 0) {
+            ingested = 1;
+        }
+    } else if (hint == LOGANA_FMT_XML) {
+        if (logana_stream_hub_ingest(&g_stream_hub, LOGANA_TRANSPORT_HTTP, hint, data, len, NULL) == 0) {
+            ingested = 1;
+        }
+    } else {
+        /* Try single record first; if multi-line NDJSON/KV, split by '\n' */
+        if (logana_stream_hub_ingest(&g_stream_hub, LOGANA_TRANSPORT_HTTP, hint, data, len, NULL) == 0) {
+            ingested = 1;
+        } else {
+            size_t start = 0;
+            for (size_t i = 0; i < len; ++i) {
+                if (data[i] == '\n') {
+                    size_t l = i - start;
+                    if (l > 0 && data[start + l - 1] == '\r') l--;
+                    if (l > 0 && logana_stream_hub_ingest(&g_stream_hub, LOGANA_TRANSPORT_HTTP, hint, data + start, l, NULL) == 0) {
+                        ingested++;
+                    }
+                    start = i + 1;
+                }
+            }
+            if (start < len) {
+                size_t l = len - start;
+                if (l > 0 && data[start + l - 1] == '\r') l--;
+                if (l > 0 && logana_stream_hub_ingest(&g_stream_hub, LOGANA_TRANSPORT_HTTP, hint, data + start, l, NULL) == 0) {
+                    ingested++;
+                }
+            }
+        }
+    }
+
+    cJSON *out = cJSON_CreateObject();
+    cJSON_AddBoolToObject(out, "ok", ingested > 0);
+    cJSON_AddNumberToObject(out, "ingested", (double)ingested);
+    char *json = logana_cjson_to_string(out);
+    cJSON_Delete(out);
+    logana_send_json(res, ingested > 0 ? CWIST_HTTP_OK : CWIST_HTTP_BAD_REQUEST, json);
+}
 
 static void logana_signal_handler(int signo) {
     if (g_engine) g_engine->shutting_down = true;
@@ -355,7 +443,17 @@ static void logana_http_handler(int client_fd, void *arg) {
     res->keep_alive = false;
 
     const char *path = req->path && req->path->data ? req->path->data : "/";
+    if (req->method == CWIST_HTTP_GET && strncmp(path, "/ws/stream", 10) == 0) {
+        cwist_http_response_destroy(res);
+        logana_stream_hub_serve_ws(&g_stream_hub, req, client_fd);
+        cwist_http_request_destroy(req);
+        cwist_free(buffer);
+        return;
+    }
+
     if (req->method == CWIST_HTTP_GET && strcmp(path, "/") == 0) logana_handle_root(req, res);
+    else if (req->method == CWIST_HTTP_POST && strcmp(path, "/ingest/stream") == 0) logana_handle_stream_ingest(req, res);
+    else if (req->method == CWIST_HTTP_GET && strcmp(path, "/stream/stats") == 0) logana_handle_stream_stats(req, res);
     else if (req->method == CWIST_HTTP_POST && strcmp(path, "/ingest") == 0) logana_handle_ingest(req, res);
     else if (req->method == CWIST_HTTP_GET && strstr(path, "/status") != NULL) logana_handle_status(req, res);
     else if (req->method == CWIST_HTTP_GET && strstr(path, "/view") != NULL) logana_handle_report(req, res);
@@ -378,6 +476,11 @@ int logana_server_run(logana_engine_t *engine, const logana_server_opts_t *opts)
     signal(SIGINT, logana_signal_handler);
     signal(SIGTERM, logana_signal_handler);
 
+    uint16_t tcp_port = logana_env_port("LOGANA_TCP_PORT", 24446);
+    uint16_t udp_port = logana_env_port("LOGANA_UDP_PORT", 24447);
+    logana_stream_hub_init(&g_stream_hub, tcp_port, udp_port);
+    logana_stream_hub_start(&g_stream_hub);
+
     cwist_server_config config = {
         .use_forking = false,
         .use_threading = true,
@@ -385,6 +488,7 @@ int logana_server_run(logana_engine_t *engine, const logana_server_opts_t *opts)
     };
     cwist_http_server_loop(server_fd, &config, logana_http_handler, NULL);
 
+    logana_stream_hub_stop(&g_stream_hub);
     close(server_fd);
     return 0;
 }

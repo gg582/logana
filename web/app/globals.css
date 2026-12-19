@@ -1766,6 +1766,168 @@ body::after {
   margin-top: 20px;
 }
 
+/* ─────────── Live Stream Telemetry Panel ─────────── */
+.live-section {
+  margin-top: 20px;
+}
+
+.live-panel {
+  display: grid;
+  gap: 12px;
+}
+
+.live-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.live-toggle-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font: 700 11.5px/1 var(--font-fira), monospace;
+  letter-spacing: 0.08em;
+  border: 1px solid var(--border-glass);
+  background: var(--glass-control);
+  color: var(--muted);
+}
+
+.live-pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.live-pill-live {
+  background: var(--sev-ok-bg);
+  border-color: var(--sev-ok-border);
+  color: var(--sev-ok);
+}
+
+.live-pill-live .live-pill-dot {
+  box-shadow: 0 0 10px var(--sev-ok);
+  animation: glowPulse 1.8s ease-in-out infinite;
+}
+
+.live-pill-reconnecting,
+.live-pill-connecting {
+  background: var(--sev-warn-bg);
+  border-color: var(--sev-warn-border);
+  color: var(--sev-warn);
+}
+
+.live-pill-paused {
+  background: var(--glass-control);
+  color: var(--muted);
+}
+
+.live-counters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
+  gap: 8px;
+}
+
+.live-stat {
+  border-radius: 14px;
+  border: 1px solid var(--border-glass);
+  background: var(--glass-card);
+  padding: 8px 11px;
+  box-shadow: inset 0 1px 0 var(--specular-side);
+}
+
+.live-stat span {
+  display: block;
+  font: 600 10px/1.2 var(--font-fira), monospace;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+.live-stat strong {
+  display: block;
+  margin-top: 4px;
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+}
+
+.live-stat-warn strong {
+  color: var(--sev-warn);
+}
+
+.live-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.live-canvas-wrap {
+  border-radius: 18px;
+  border: 1px solid var(--border-glass);
+  background: var(--chart-surface);
+  overflow: hidden;
+  box-shadow: inset 0 1px 0 var(--specular-side);
+  padding: 6px;
+}
+
+.live-canvas {
+  display: block;
+  width: 100%;
+  height: 240px;
+}
+
+.live-ticker {
+  border-radius: 14px;
+  border: 1px solid var(--border-glass);
+  background: var(--glass-card);
+  overflow: hidden;
+}
+
+.live-ticker-row {
+  display: grid;
+  grid-template-columns: 60px 48px 52px 112px 1fr;
+  gap: 8px;
+  align-items: center;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  font: 400 11.5px/1.4 var(--font-fira), monospace;
+}
+
+.live-ticker-row:last-child {
+  border-bottom: none;
+}
+
+.live-tag {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--muted);
+  text-align: center;
+  padding: 2px 5px;
+  border-radius: 6px;
+  background: var(--glass-control);
+  border: 1px solid var(--border-glass);
+}
+
+@media (max-width: 720px) {
+  .live-ticker-row {
+    grid-template-columns: 56px 46px 1fr;
+  }
+  .live-ticker-row .explorer-entity,
+  .live-ticker-row .live-tag:nth-child(3) {
+    display: none;
+  }
+}
+
 /* ─────────── Scrollbar ─────────── */
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-track { background: var(--scroll-track); border-radius: 4px; }

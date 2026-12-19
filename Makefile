@@ -2,8 +2,9 @@ MAKEFLAGS += -j
 
 CC       ?= gcc
 TARGET   := bin/logana-engine
+USE_SYSTEM_CWIST ?= 0
 LIBTTAK  := lib/libttak/lib/libttak.a
-CWIST_REPO ?= https://github.com/religiya-serdtsa/cwist.git
+CWIST_REPO ?= https://github.com/c4punks/CWIST.git
 CWIST_REF  ?= v4.6.4
 CWIST_ROOT ?= .deps/cwist
 CWIST_LIB  := $(CWIST_ROOT)/libcwist.a
@@ -15,11 +16,19 @@ CWIST_MAKE_ARGS ?= $(if $(filter 1,$(CWIST_SYSTEM_SQLITE)),CWIST_DB=0,)
 CWIST_SQLITE_STAMP := $(CWIST_ROOT)/.logana-cwist-sqlite-ready
 
 SRCDIRS  := . src src/core src/analysis src/analysis/pipeline src/analysis/strategy src/analysis/metrics src/render src/server src/utils
+ifeq ($(USE_SYSTEM_CWIST),1)
+INCDIRS  := . include /usr/local/include /usr/local/include/cwist/vendor
+LIB_DEPS :=
+LINK_LIBS := $(shell pkg-config --libs cwist) -lexpat
+else
 INCDIRS  := . include lib/libttak/include $(CWIST_ROOT)/include $(CWIST_ROOT)/lib
+LIB_DEPS := libttak cwist
+LINK_LIBS := $(CWIST_LIB) $(LIBTTAK) $(CWIST_CJSON) $(CWIST_URIPARSER)
+endif
 
 CFLAGS   ?= -O3 -std=c17 -Wall -Wextra -Wshadow -pthread -D_GNU_SOURCE -D_REENTRANT -fno-strict-aliasing
 CPPFLAGS += $(addprefix -I,$(INCDIRS))
-LDFLAGS  += -pthread -lm -lsqlite3 -lssl -lcrypto -ldl -lstdc++ -lz -lcurl -lnghttp2
+LDFLAGS  += -pthread -lm -lsqlite3 -lssl -lcrypto -ldl -lstdc++ -lz -lcurl -lnghttp2 -lexpat
 
 SRC      := $(sort $(foreach d,$(SRCDIRS),$(wildcard $(d)/*.c)))
 SRC      := $(filter-out ./sparse_guard.c,$(SRC))
@@ -59,9 +68,9 @@ $(CWIST_SQLITE_STAMP): $(CWIST_STAMP)
 cwist: prepare-cwist
 	$(MAKE) -C $(CWIST_ROOT) $(CWIST_MAKE_ARGS)
 
-$(TARGET): libttak cwist dirs $(OBJ)
+$(TARGET): $(LIB_DEPS) dirs $(OBJ)
 	@mkdir -p $(dir $@)
-	$(CC) $(OBJ) $(CWIST_LIB) $(LIBTTAK) $(CWIST_CJSON) $(CWIST_URIPARSER) -o $@ $(LDFLAGS)
+	$(CC) $(OBJ) $(LINK_LIBS) -o $@ $(LDFLAGS)
 
 obj/%.o: %.c
 	@mkdir -p $(dir $@)

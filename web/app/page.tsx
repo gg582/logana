@@ -19,6 +19,7 @@ import {
   type GlobalFilterState,
 } from "../components/FilterBar";
 import { LogsExplorer } from "../components/LogsExplorer";
+import { LiveStreamPanel } from "../components/LiveStreamPanel";
 
 const SAMPLE = `{"timestamp":"2026-05-31T18:00:01.000Z","level":"INFO","service":"auth-api","latency_ms":20.0,"http_status":200,"active_users":1400,"cpu_util":40.0,"mem_rss_mb":512.0}
 {"timestamp":"2026-05-31T18:00:02.000Z","level":"INFO","service":"payment-v2","latency_ms":110.3,"http_status":200,"active_users":451,"cpu_util":30.1,"mem_rss_mb":1024.0}
@@ -805,7 +806,7 @@ function FitText({
 
 /* ─────────── React components ─────────── */
 
-type WindowKey = "input" | "runState" | "analysis" | "explorer" | "schema" | "rules";
+type WindowKey = "input" | "runState" | "live" | "analysis" | "explorer" | "schema" | "rules";
 
 function AnimatedWindow({
   show,
@@ -945,6 +946,7 @@ function Dock({
   const items: { key: WindowKey; label: string }[] = [
     { key: "input", label: "Input" },
     { key: "runState", label: "State" },
+    { key: "live", label: "Live" },
     { key: "analysis", label: "Output" },
     { key: "explorer", label: "Logs" },
     { key: "schema", label: "Schema" },
@@ -1841,6 +1843,7 @@ export default function Home() {
   const [windows, setWindows] = useState<Record<WindowKey, boolean>>({
     input: true,
     runState: true,
+    live: true,
     analysis: true,
     explorer: true,
     schema: true,
@@ -2374,6 +2377,20 @@ export default function Home() {
             </div>
         </WindowShell>
       </section>
+
+      {/* Live Stream Telemetry (single active WS + 60fps interpolation) */}
+      <WindowShell show={windows.live} onClose={() => toggleWindow("live")} className="live-section animate-fade-in-up window">
+        <div className="window-head">
+          <div>
+            <h2>Live Stream Hub</h2>
+            <p>
+              Single active WebSocket fed by raw TCP, raw UDP, HTTP, and WS across JSON (cJSON), XML (libexpat, DTD/XXE
+              disabled), Protobuf (cwist wire reader), and bounded KV — rendered at 60fps with Smooth/Raw toggle.
+            </p>
+          </div>
+        </div>
+        <LiveStreamPanel />
+      </WindowShell>
 
       <WindowShell show={windows.analysis} onClose={() => toggleWindow("analysis")} className="result-stage animate-fade-in-up window">
         <div className="window-head">
