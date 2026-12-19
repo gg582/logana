@@ -336,7 +336,7 @@ static void logana_http_handler(int client_fd, void *arg) {
     }
 
     size_t buffer_len = 0;
-    cwist_http_request *req = cwist_http_receive_request(client_fd, buffer, CWIST_HTTP_READ_BUFFER_SIZE, &buffer_len);
+    cwist_http_request *req = cwist_http_receive_request(client_fd, buffer, CWIST_HTTP_READ_BUFFER_SIZE, &buffer_len, NULL);
     if (!req) {
         cwist_free(buffer);
         close(client_fd);

@@ -4,13 +4,14 @@ CC       ?= gcc
 TARGET   := bin/logana-engine
 LIBTTAK  := lib/libttak/lib/libttak.a
 CWIST_REPO ?= https://github.com/religiya-serdtsa/cwist.git
-CWIST_REF  ?= main
+CWIST_REF  ?= v4.6.4
 CWIST_ROOT ?= .deps/cwist
 CWIST_LIB  := $(CWIST_ROOT)/libcwist.a
 CWIST_CJSON := $(CWIST_ROOT)/lib/cjson/libcjson.a
 CWIST_URIPARSER := $(CWIST_ROOT)/lib/uriparser/build/liburiparser.a
-CWIST_STAMP := $(CWIST_ROOT)/.logana-cwist-ready
+CWIST_STAMP := $(CWIST_ROOT)/.logana-cwist-$(CWIST_REF)-ready
 CWIST_SYSTEM_SQLITE ?= 0
+CWIST_MAKE_ARGS ?= $(if $(filter 1,$(CWIST_SYSTEM_SQLITE)),CWIST_DB=0,)
 CWIST_SQLITE_STAMP := $(CWIST_ROOT)/.logana-cwist-sqlite-ready
 
 SRCDIRS  := . src src/core src/analysis src/analysis/pipeline src/analysis/strategy src/analysis/metrics src/render src/server src/utils
@@ -40,20 +41,23 @@ $(CWIST_STAMP):
 	@if [ ! -d "$(CWIST_ROOT)/.git" ]; then \
 		echo "Cloning cwist from $(CWIST_REPO) ($(CWIST_REF))..."; \
 		git clone --depth=1 --branch "$(CWIST_REF)" "$(CWIST_REPO)" "$(CWIST_ROOT)"; \
+	elif [ "$$(cat "$@" 2>/dev/null)" != "$(CWIST_REF)" ]; then \
+		echo "Updating cwist to $(CWIST_REF)..."; \
+		git -C "$(CWIST_ROOT)" fetch --depth=1 origin "$(CWIST_REF)" && \
+		git -C "$(CWIST_ROOT)" checkout --detach FETCH_HEAD; \
 	fi
 	@echo "Preparing cwist dependencies..."
 	@git -C "$(CWIST_ROOT)" submodule update --init --recursive --depth=1
-	@touch $@
+	@printf '%s\n' "$(CWIST_REF)" > $@
 
 $(CWIST_SQLITE_STAMP): $(CWIST_STAMP)
 	@if [ "$(CWIST_SYSTEM_SQLITE)" = "1" ]; then \
-		echo "Configuring cwist to link against system SQLite..."; \
-		CWIST_MAKEFILE="$(CWIST_ROOT)/Makefile" python3 -c 'from pathlib import Path; import os; path = Path(os.environ["CWIST_MAKEFILE"]); text = path.read_text(); dollar = chr(36); text = text.replace(" -I./lib/sqlite3", ""); text = text if " -lsqlite3" in text else text.replace(" -lttak\n", " -lttak -lsqlite3\n", 1); all_line = "all: " + " ".join([dollar + "(LIBTTAK_LIB)", dollar + "(CJSON_LIB)", dollar + "(URIPARSER_LIB)", dollar + "(LIB_NAME)"]) + "\n"; lines = []; [lines.append(all_line if line.startswith("all:") and "sqlite3.c" in line else line) for line in text.splitlines(True) if line != "       lib/sqlite3/sqlite3.c \\\n"]; path.write_text("".join(lines))'; \
+		echo "Using system SQLite (building cwist with CWIST_DB=0)..."; \
 	fi
 	@touch $@
 
 cwist: prepare-cwist
-	$(MAKE) -C $(CWIST_ROOT)
+	$(MAKE) -C $(CWIST_ROOT) $(CWIST_MAKE_ARGS)
 
 $(TARGET): libttak cwist dirs $(OBJ)
 	@mkdir -p $(dir $@)
