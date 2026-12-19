@@ -1771,6 +1771,66 @@ body::after {
   margin-top: 20px;
 }
 
+.source-connect-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.source-url-input {
+  flex: 1 1 320px;
+  padding-left: 14px;
+}
+
+.source-error {
+  font: 500 12px/1.4 var(--font-fira), monospace;
+  color: var(--sev-error);
+  padding: 6px 12px;
+  border-radius: 10px;
+  background: var(--sev-error-bg);
+  border: 1px solid var(--sev-error-border);
+}
+
+.source-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.source-chip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 14px;
+  border: 1px solid var(--border-glass);
+  background: var(--glass-card);
+  box-shadow: inset 0 1px 0 var(--specular-side);
+}
+
+.source-url {
+  font: 500 12px/1.3 var(--font-fira), monospace;
+  color: var(--fg);
+  word-break: break-all;
+}
+
+.source-meta {
+  font: 500 11.5px/1.2 var(--font-fira), monospace;
+  color: var(--muted);
+  margin-left: auto;
+}
+
+.source-last-err {
+  font: 500 11px/1.2 var(--font-fira), monospace;
+  color: var(--sev-warn);
+  max-width: 240px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .live-panel {
   display: grid;
   gap: 12px;

@@ -1,6 +1,7 @@
 #include "logana/server.h"
 #include "logana/logana.h"
 #include "logana/proto_schema.h"
+#include "logana/source_puller.h"
 #include "logana/stream_hub.h"
 #include "logana/tsdb.h"
 
@@ -20,9 +21,11 @@
 
 static logana_engine_t *g_engine = NULL;
 static logana_stream_hub_t g_stream_hub;
+static logana_source_manager_t g_sources;
 static logana_tsdb_t g_tsdb;
 
 static char *logana_cjson_to_string(cJSON *json);
+static void logana_set_response(cwist_http_response *res, cwist_http_status_t status, const char *content_type, const char *body);
 static void logana_send_json(cwist_http_response *res, cwist_http_status_t status, char *json);
 static void logana_send_error(cwist_http_response *res, cwist_http_status_t status, const char *message);
 
@@ -185,6 +188,75 @@ static void logana_handle_schema_proto(cwist_http_request *req, cwist_http_respo
     }
     char *json = logana_proto_schema_to_json();
     logana_send_json(res, CWIST_HTTP_OK, json);
+}
+
+static void logana_handle_sources_list(cwist_http_request *req, cwist_http_response *res) {
+    (void)req;
+    char *json = logana_sources_list_json(&g_sources);
+    if (!json) {
+        logana_send_error(res, CWIST_HTTP_INTERNAL_ERROR, "oom");
+        return;
+    }
+    logana_send_json(res, CWIST_HTTP_OK, json);
+}
+
+static void logana_handle_sources_add(cwist_http_request *req, cwist_http_response *res) {
+    if (!req->body || !req->body->data || req->body->size == 0) {
+        logana_send_error(res, CWIST_HTTP_BAD_REQUEST, "json body with url is required");
+        return;
+    }
+    cJSON *body = cJSON_ParseWithLength(req->body->data, req->body->size);
+    if (!body || !cJSON_IsObject(body)) {
+        if (body) cJSON_Delete(body);
+        logana_send_error(res, CWIST_HTTP_BAD_REQUEST, "invalid json body");
+        return;
+    }
+    cJSON *url = cJSON_GetObjectItemCaseSensitive(body, "url");
+    cJSON *fmt = cJSON_GetObjectItemCaseSensitive(body, "format");
+    cJSON *interval = cJSON_GetObjectItemCaseSensitive(body, "intervalMs");
+    if (!cJSON_IsString(url) || !url->valuestring || !url->valuestring[0]) {
+        cJSON_Delete(body);
+        logana_send_error(res, CWIST_HTTP_BAD_REQUEST, "url is required");
+        return;
+    }
+
+    logana_stream_format_t fhint = (cJSON_IsString(fmt) && fmt->valuestring)
+        ? logana_stream_parse_format_hint(fmt->valuestring)
+        : LOGANA_FMT_AUTO;
+    uint32_t iv = (cJSON_IsNumber(interval) && interval->valuedouble > 0)
+        ? (uint32_t)interval->valuedouble
+        : 1000u;
+
+    char err_msg[160] = {0};
+    uint64_t id = logana_sources_add(&g_sources, url->valuestring, fhint, iv, err_msg, sizeof(err_msg));
+    cJSON_Delete(body);
+
+    if (id == 0) {
+        logana_send_error(res, CWIST_HTTP_BAD_REQUEST, err_msg[0] ? err_msg : "failed to add source");
+        return;
+    }
+
+    cJSON *out = cJSON_CreateObject();
+    cJSON_AddNumberToObject(out, "id", (double)id);
+    cJSON_AddBoolToObject(out, "ok", true);
+    char *json = logana_cjson_to_string(out);
+    cJSON_Delete(out);
+    logana_send_json(res, CWIST_HTTP_CREATED, json);
+}
+
+static void logana_handle_sources_delete(cwist_http_request *req, cwist_http_response *res) {
+    const char *path = req->path && req->path->data ? req->path->data : "";
+    const char *prefix = "/sources/";
+    if (strncmp(path, prefix, strlen(prefix)) != 0) {
+        logana_send_error(res, CWIST_HTTP_BAD_REQUEST, "invalid source id");
+        return;
+    }
+    uint64_t id = (uint64_t)strtoull(path + strlen(prefix), NULL, 10);
+    if (id == 0 || !logana_sources_remove(&g_sources, id)) {
+        logana_send_error(res, CWIST_HTTP_NOT_FOUND, "source not found");
+        return;
+    }
+    logana_set_response(res, CWIST_HTTP_OK, "application/json", "{\"ok\":true}");
 }
 
 static void logana_handle_schema_descriptor(cwist_http_request *req, cwist_http_response *res) {
@@ -524,6 +596,9 @@ static void logana_route_request(cwist_http_request *req, cwist_http_response *r
     else if (req->method == CWIST_HTTP_GET && strcmp(path, "/schema/proto") == 0) logana_handle_schema_get(req, res);
     else if (req->method == CWIST_HTTP_POST && strcmp(path, "/schema/proto") == 0) logana_handle_schema_proto(req, res);
     else if (req->method == CWIST_HTTP_POST && strcmp(path, "/schema/descriptor") == 0) logana_handle_schema_descriptor(req, res);
+    else if (req->method == CWIST_HTTP_GET && strcmp(path, "/sources") == 0) logana_handle_sources_list(req, res);
+    else if (req->method == CWIST_HTTP_POST && strcmp(path, "/sources") == 0) logana_handle_sources_add(req, res);
+    else if (req->method == CWIST_HTTP_DELETE && strncmp(path, "/sources/", 9) == 0) logana_handle_sources_delete(req, res);
     else if (req->method == CWIST_HTTP_POST && strcmp(path, "/ingest") == 0) logana_handle_ingest(req, res);
     else if (req->method == CWIST_HTTP_GET && strstr(path, "/status") != NULL) logana_handle_status(req, res);
     else if (req->method == CWIST_HTTP_GET && strstr(path, "/view") != NULL) logana_handle_report(req, res);
@@ -626,6 +701,7 @@ int logana_server_run(logana_engine_t *engine, const logana_server_opts_t *opts)
     logana_stream_hub_init(&g_stream_hub, tcp_port, udp_port);
     logana_stream_hub_attach_tsdb(&g_stream_hub, &g_tsdb);
     logana_stream_hub_start(&g_stream_hub);
+    logana_sources_init(&g_sources, &g_stream_hub);
 
     const char *tls_cert = getenv("LOGANA_TLS_CERT");
     const char *tls_key = getenv("LOGANA_TLS_KEY");
@@ -654,6 +730,7 @@ int logana_server_run(logana_engine_t *engine, const logana_server_opts_t *opts)
         cwist_http_server_loop(server_fd, &config, logana_http_handler, NULL);
     }
 
+    logana_sources_stop_all(&g_sources);
     logana_stream_hub_stop(&g_stream_hub);
     logana_tsdb_stop(&g_tsdb);
     close(server_fd);

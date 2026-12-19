@@ -38,6 +38,18 @@ type TickMessage = {
   recent: RecentEvent[];
 };
 
+type ExternalSource = {
+  id: number;
+  url: string;
+  protocol: string;
+  format: string;
+  intervalMs: number;
+  state: string;
+  received: number;
+  errors: number;
+  lastError: string;
+};
+
 type SamplePoint = {
   ts: number;
   value: number;
@@ -95,6 +107,13 @@ export function LiveStreamPanel() {
   const [hiddenKeys, setHiddenKeys] = useState<Record<string, boolean>>({});
   const [bursting, setBursting] = useState(false);
 
+  const [sourceUrl, setSourceUrl] = useState("");
+  const [sourceFormat, setSourceFormat] = useState("auto");
+  const [sourceIntervalMs, setSourceIntervalMs] = useState(1000);
+  const [sourceError, setSourceError] = useState("");
+  const [sources, setSources] = useState<ExternalSource[]>([]);
+  const [connectingSrc, setConnectingSrc] = useState(false);
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const historyRef = useRef<Map<string, SamplePoint[]>>(new Map());
@@ -110,6 +129,70 @@ export function LiveStreamPanel() {
   useEffect(() => {
     hiddenRef.current = hiddenKeys;
   }, [hiddenKeys]);
+
+  /* Poll active external source connectors status */
+  useEffect(() => {
+    let active = true;
+    const loadSources = () => {
+      fetch("/api/sources", { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (active && data && Array.isArray(data.sources)) {
+            setSources(data.sources);
+          }
+        })
+        .catch(() => {});
+    };
+    loadSources();
+    const timer = setInterval(loadSources, 1500);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  const connectExternalSource = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = sourceUrl.trim();
+    if (!trimmed) {
+      setSourceError("Enter ws://, wss://, http://, https://, tcp://host:port, or udp://host:port");
+      return;
+    }
+    setConnectingSrc(true);
+    setSourceError("");
+    try {
+      const res = await fetch("/api/sources", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          url: trimmed,
+          format: sourceFormat,
+          intervalMs: sourceIntervalMs,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setSourceError(data?.error ?? "failed to connect source");
+      } else {
+        setSourceUrl("");
+        const listRes = await fetch("/api/sources", { cache: "no-store" }).then((r) => r.json());
+        if (Array.isArray(listRes?.sources)) setSources(listRes.sources);
+      }
+    } catch {
+      setSourceError("failed to reach engine");
+    } finally {
+      setConnectingSrc(false);
+    }
+  };
+
+  const disconnectSource = async (id: number) => {
+    try {
+      await fetch(`/api/sources/${id}`, { method: "DELETE" });
+      setSources((prev) => prev.filter((s) => s.id !== id));
+    } catch {
+      // ignore
+    }
+  };
 
   /* Preload persisted time-series history from cwist ORM SQLite TSDB */
   useEffect(() => {
@@ -453,6 +536,69 @@ export function LiveStreamPanel() {
 
   return (
     <div className="live-panel">
+      <form className="source-connect-form" onSubmit={connectExternalSource}>
+        <input
+          type="text"
+          className="filter-search source-url-input"
+          placeholder="Connect external source: ws://host:port/stream · http://host/metrics · tcp://host:port · udp://0.0.0.0:9000"
+          value={sourceUrl}
+          onChange={(e) => setSourceUrl(e.target.value)}
+        />
+        <select
+          className="filter-time-select"
+          value={sourceFormat}
+          aria-label="Source format"
+          onChange={(e) => setSourceFormat(e.target.value)}
+        >
+          <option value="auto">auto format</option>
+          <option value="json">JSON</option>
+          <option value="xml">XML (expat)</option>
+          <option value="protobuf">Protobuf</option>
+          <option value="kv">KV</option>
+        </select>
+        <input
+          type="number"
+          className="control-input"
+          min={100}
+          max={60000}
+          step={100}
+          value={sourceIntervalMs}
+          onChange={(e) => setSourceIntervalMs(Math.max(100, Number(e.target.value) || 1000))}
+          title="HTTP/HTTPS polling interval (ms)"
+          aria-label="Polling interval ms"
+        />
+        <button type="submit" className="button" disabled={connectingSrc}>
+          {connectingSrc ? "Connecting…" : "Connect Source"}
+        </button>
+      </form>
+
+      {sourceError ? <div className="source-error">{sourceError}</div> : null}
+
+      {sources.length > 0 && (
+        <div className="source-list">
+          {sources.map((src) => (
+            <div className="source-chip" key={src.id}>
+              <span className={`live-pill live-pill-${src.state === "connected" ? "live" : src.state === "error" ? "reconnecting" : "connecting"}`}>
+                <span className="live-pill-dot" aria-hidden="true" />
+                {src.protocol.toUpperCase()} · {src.state.toUpperCase()}
+              </span>
+              <code className="source-url">{src.url}</code>
+              <span className="source-meta">
+                {src.format} · {src.received} rx{src.errors > 0 ? ` · ${src.errors} err` : ""}
+              </span>
+              {src.lastError ? <span className="source-last-err" title={src.lastError}>{src.lastError}</span> : null}
+              <button
+                type="button"
+                className="filter-reset"
+                onClick={() => disconnectSource(src.id)}
+              >
+                Disconnect
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
       <div className="live-toolbar">
         <span className={`live-pill live-pill-${connState}`}>
           <span className="live-pill-dot" aria-hidden="true" />

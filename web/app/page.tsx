@@ -2384,8 +2384,9 @@ export default function Home() {
           <div>
             <h2>Live Stream Hub</h2>
             <p>
-              Single active WebSocket fed by raw TCP, raw UDP, HTTP, and WS across JSON (cJSON), XML (libexpat, DTD/XXE
-              disabled), Protobuf (cwist wire reader), and bounded KV — rendered at 60fps with Smooth/Raw toggle.
+              Enter any external <code>ws://</code>, <code>wss://</code>, <code>http://</code>, <code>https://</code>,{" "}
+              <code>tcp://host:port</code>, or <code>udp://host:port</code> source to actively pull &amp; analyze JSON,
+              XML (libexpat), Protobuf, or KV streams with 60fps interpolated rendering and TSDB history.
             </p>
           </div>
         </div>
