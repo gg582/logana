@@ -164,9 +164,16 @@ int logana_stream_hub_ingest(logana_stream_hub_t *hub,
     record_transport_counter(hub, transport);
     record_format_counter(hub, ev.format);
     hub_update_state(hub, transport, &ev);
+    if (hub->tsdb && hub->tsdb->enabled) {
+        (void)logana_tsdb_record(hub->tsdb, transport_name(transport), &ev);
+    }
 
     if (out_event) *out_event = ev;
     return 0;
+}
+
+void logana_stream_hub_attach_tsdb(logana_stream_hub_t *hub, logana_tsdb_t *tsdb) {
+    if (hub) hub->tsdb = tsdb;
 }
 
 static cJSON *build_stats_object(logana_stream_hub_t *hub) {
@@ -582,14 +589,17 @@ void logana_stream_hub_stop(logana_stream_hub_t *hub) {
 
 /* ── Single Active WebSocket Handler (bidirectional ingest + live ticks) ──── */
 
-void logana_stream_hub_serve_ws(logana_stream_hub_t *hub, cwist_http_request *req, int client_fd) {
-    static const char *const allow_any[] = { "*" };
-    cwist_websocket *ws = cwist_websocket_upgrade_ex(req, client_fd, allow_any, 1);
-    if (!ws) {
-        close(client_fd);
-        return;
-    }
+typedef struct cwist_ws_upgrade_policy {
+    const char *const *allowed_origins;
+    size_t origin_count;
+    bool no_deflate;
+    bool tls;
+} cwist_ws_upgrade_policy;
 
+extern cwist_websocket *cwist_ws_internal_upgrade_tls(cwist_http_request *req, void *https_conn,
+                                                      const cwist_ws_upgrade_policy *policy);
+
+static void hub_run_ws_session(logana_stream_hub_t *hub, cwist_websocket *ws, bool close_fd_on_exit, int client_fd) {
     int slot = -1;
     pthread_mutex_lock(&hub->ws_lock);
     for (size_t i = 0; i < LOGANA_HUB_MAX_WS_CLIENTS; ++i) {
@@ -606,11 +616,10 @@ void logana_stream_hub_serve_ws(logana_stream_hub_t *hub, cwist_http_request *re
     if (slot < 0) {
         cwist_websocket_close(ws);
         cwist_websocket_destroy(ws);
-        close(client_fd);
+        if (close_fd_on_exit) close(client_fd);
         return;
     }
 
-    /* Push immediate initial snapshot so client renders instantly */
     char *init_snap = logana_stream_hub_snapshot_json(hub, false);
     if (init_snap) {
         pthread_mutex_lock(&hub->ws_clients[slot].send_lock);
@@ -619,7 +628,6 @@ void logana_stream_hub_serve_ws(logana_stream_hub_t *hub, cwist_http_request *re
         free(init_snap);
     }
 
-    /* Read loop: accept JSON/XML/KV text or binary Protobuf frames right on WS */
     while (atomic_load(&hub->running) && !ws->is_closed) {
         cwist_ws_frame *frame = cwist_websocket_receive(ws);
         if (!frame) break;
@@ -650,5 +658,28 @@ void logana_stream_hub_serve_ws(logana_stream_hub_t *hub, cwist_http_request *re
 
     cwist_websocket_close(ws);
     cwist_websocket_destroy(ws);
-    close(client_fd);
+    if (close_fd_on_exit) close(client_fd);
+}
+
+void logana_stream_hub_serve_ws(logana_stream_hub_t *hub, cwist_http_request *req, int client_fd) {
+    static const char *const allow_any[] = { "*" };
+    cwist_websocket *ws = cwist_websocket_upgrade_ex(req, client_fd, allow_any, 1);
+    if (!ws) {
+        close(client_fd);
+        return;
+    }
+    hub_run_ws_session(hub, ws, true, client_fd);
+}
+
+void logana_stream_hub_serve_wss(logana_stream_hub_t *hub, cwist_http_request *req, void *https_conn) {
+    static const char *const allow_any[] = { "*" };
+    cwist_ws_upgrade_policy policy = {
+        .allowed_origins = allow_any,
+        .origin_count = 1,
+        .no_deflate = false,
+        .tls = true,
+    };
+    cwist_websocket *ws = cwist_ws_internal_upgrade_tls(req, https_conn, &policy);
+    if (!ws) return;
+    hub_run_ws_session(hub, ws, false, -1);
 }

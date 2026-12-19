@@ -1,11 +1,15 @@
 #include "logana/server.h"
 #include "logana/logana.h"
+#include "logana/proto_schema.h"
 #include "logana/stream_hub.h"
+#include "logana/tsdb.h"
 
 #include <cjson/cJSON.h>
 #include <cwist/core/mem/alloc.h>
 #include <cwist/core/sstring/sstring.h>
 #include <cwist/net/http/http.h>
+#include <cwist/net/http/https.h>
+#include <cwist/net/http/query.h>
 
 #include <errno.h>
 #include <signal.h>
@@ -16,6 +20,7 @@
 
 static logana_engine_t *g_engine = NULL;
 static logana_stream_hub_t g_stream_hub;
+static logana_tsdb_t g_tsdb;
 
 static char *logana_cjson_to_string(cJSON *json);
 static void logana_send_json(cwist_http_response *res, cwist_http_status_t status, char *json);
@@ -101,6 +106,99 @@ static void logana_handle_stream_ingest(cwist_http_request *req, cwist_http_resp
     char *json = logana_cjson_to_string(out);
     cJSON_Delete(out);
     logana_send_json(res, ingested > 0 ? CWIST_HTTP_OK : CWIST_HTTP_BAD_REQUEST, json);
+}
+
+static bool logana_get_query_param(cwist_http_request *req, const char *key, char *out, size_t cap) {
+    if (!req || !req->query_params || !key || !out || cap == 0) return false;
+    const char *v = cwist_query_map_get(req->query_params, key);
+    if (!v || !*v) return false;
+    snprintf(out, cap, "%s", v);
+    return true;
+}
+
+static void logana_handle_stream_history(cwist_http_request *req, cwist_http_response *res) {
+    char key_buf[64] = {0};
+    char from_buf[32] = {0};
+    char to_buf[32] = {0};
+    char limit_buf[32] = {0};
+
+    logana_get_query_param(req, "key", key_buf, sizeof(key_buf));
+    uint64_t from_ms = logana_get_query_param(req, "from", from_buf, sizeof(from_buf))
+        ? (uint64_t)strtoull(from_buf, NULL, 10) : 0;
+    uint64_t to_ms = logana_get_query_param(req, "to", to_buf, sizeof(to_buf))
+        ? (uint64_t)strtoull(to_buf, NULL, 10) : 0;
+    size_t limit = logana_get_query_param(req, "limit", limit_buf, sizeof(limit_buf))
+        ? (size_t)strtoul(limit_buf, NULL, 10) : 500u;
+
+    char *json = logana_tsdb_query_metrics_json(&g_tsdb, key_buf[0] ? key_buf : NULL, from_ms, to_ms, limit);
+    if (!json) {
+        logana_send_error(res, CWIST_HTTP_INTERNAL_ERROR, "oom");
+        return;
+    }
+    logana_send_json(res, CWIST_HTTP_OK, json);
+}
+
+static void logana_handle_stream_logs(cwist_http_request *req, cwist_http_response *res) {
+    char q_buf[128] = {0};
+    char limit_buf[32] = {0};
+    logana_get_query_param(req, "q", q_buf, sizeof(q_buf));
+    size_t limit = logana_get_query_param(req, "limit", limit_buf, sizeof(limit_buf))
+        ? (size_t)strtoul(limit_buf, NULL, 10) : 100u;
+
+    char *json = logana_tsdb_search_logs_json(&g_tsdb, q_buf[0] ? q_buf : NULL, limit);
+    if (!json) {
+        logana_send_error(res, CWIST_HTTP_INTERNAL_ERROR, "oom");
+        return;
+    }
+    logana_send_json(res, CWIST_HTTP_OK, json);
+}
+
+static void logana_handle_tsdb_stats(cwist_http_request *req, cwist_http_response *res) {
+    (void)req;
+    char *json = logana_tsdb_stats_json(&g_tsdb);
+    if (!json) {
+        logana_send_error(res, CWIST_HTTP_INTERNAL_ERROR, "oom");
+        return;
+    }
+    logana_send_json(res, CWIST_HTTP_OK, json);
+}
+
+static void logana_handle_schema_get(cwist_http_request *req, cwist_http_response *res) {
+    (void)req;
+    char *json = logana_proto_schema_to_json();
+    if (!json) {
+        logana_send_error(res, CWIST_HTTP_INTERNAL_ERROR, "oom");
+        return;
+    }
+    logana_send_json(res, CWIST_HTTP_OK, json);
+}
+
+static void logana_handle_schema_proto(cwist_http_request *req, cwist_http_response *res) {
+    if (!req->body || !req->body->data || req->body->size == 0) {
+        logana_send_error(res, CWIST_HTTP_BAD_REQUEST, "empty .proto body");
+        return;
+    }
+    int count = logana_proto_schema_load_text(req->body->data, req->body->size);
+    if (count < 0) {
+        logana_send_error(res, CWIST_HTTP_BAD_REQUEST, "no valid message fields found");
+        return;
+    }
+    char *json = logana_proto_schema_to_json();
+    logana_send_json(res, CWIST_HTTP_OK, json);
+}
+
+static void logana_handle_schema_descriptor(cwist_http_request *req, cwist_http_response *res) {
+    if (!req->body || !req->body->data || req->body->size == 0) {
+        logana_send_error(res, CWIST_HTTP_BAD_REQUEST, "empty descriptor body");
+        return;
+    }
+    int count = logana_proto_schema_load_descriptor_set((const uint8_t *)req->body->data, req->body->size);
+    if (count < 0) {
+        logana_send_error(res, CWIST_HTTP_BAD_REQUEST, "invalid FileDescriptorSet binary");
+        return;
+    }
+    char *json = logana_proto_schema_to_json();
+    logana_send_json(res, CWIST_HTTP_OK, json);
 }
 
 static void logana_signal_handler(int signo) {
@@ -415,6 +513,24 @@ static void logana_handle_root(cwist_http_request *req, cwist_http_response *res
         "<code>GET /jobs/:id/view</code>.</p></body></html>");
 }
 
+static void logana_route_request(cwist_http_request *req, cwist_http_response *res) {
+    const char *path = req->path && req->path->data ? req->path->data : "/";
+    if (req->method == CWIST_HTTP_GET && strcmp(path, "/") == 0) logana_handle_root(req, res);
+    else if (req->method == CWIST_HTTP_POST && strcmp(path, "/ingest/stream") == 0) logana_handle_stream_ingest(req, res);
+    else if (req->method == CWIST_HTTP_GET && strcmp(path, "/stream/stats") == 0) logana_handle_stream_stats(req, res);
+    else if (req->method == CWIST_HTTP_GET && strcmp(path, "/stream/history") == 0) logana_handle_stream_history(req, res);
+    else if (req->method == CWIST_HTTP_GET && strcmp(path, "/stream/logs") == 0) logana_handle_stream_logs(req, res);
+    else if (req->method == CWIST_HTTP_GET && strcmp(path, "/stream/tsdb/stats") == 0) logana_handle_tsdb_stats(req, res);
+    else if (req->method == CWIST_HTTP_GET && strcmp(path, "/schema/proto") == 0) logana_handle_schema_get(req, res);
+    else if (req->method == CWIST_HTTP_POST && strcmp(path, "/schema/proto") == 0) logana_handle_schema_proto(req, res);
+    else if (req->method == CWIST_HTTP_POST && strcmp(path, "/schema/descriptor") == 0) logana_handle_schema_descriptor(req, res);
+    else if (req->method == CWIST_HTTP_POST && strcmp(path, "/ingest") == 0) logana_handle_ingest(req, res);
+    else if (req->method == CWIST_HTTP_GET && strstr(path, "/status") != NULL) logana_handle_status(req, res);
+    else if (req->method == CWIST_HTTP_GET && strstr(path, "/view") != NULL) logana_handle_report(req, res);
+    else if (req->method == CWIST_HTTP_GET && strncmp(path, "/jobs/", 6) == 0) logana_handle_result(req, res);
+    else logana_send_error(res, CWIST_HTTP_NOT_FOUND, "not found");
+}
+
 static void logana_http_handler(int client_fd, void *arg) {
     (void)arg;
     char *buffer = cwist_alloc(CWIST_HTTP_READ_BUFFER_SIZE);
@@ -451,20 +567,39 @@ static void logana_http_handler(int client_fd, void *arg) {
         return;
     }
 
-    if (req->method == CWIST_HTTP_GET && strcmp(path, "/") == 0) logana_handle_root(req, res);
-    else if (req->method == CWIST_HTTP_POST && strcmp(path, "/ingest/stream") == 0) logana_handle_stream_ingest(req, res);
-    else if (req->method == CWIST_HTTP_GET && strcmp(path, "/stream/stats") == 0) logana_handle_stream_stats(req, res);
-    else if (req->method == CWIST_HTTP_POST && strcmp(path, "/ingest") == 0) logana_handle_ingest(req, res);
-    else if (req->method == CWIST_HTTP_GET && strstr(path, "/status") != NULL) logana_handle_status(req, res);
-    else if (req->method == CWIST_HTTP_GET && strstr(path, "/view") != NULL) logana_handle_report(req, res);
-    else if (req->method == CWIST_HTTP_GET && strncmp(path, "/jobs/", 6) == 0) logana_handle_result(req, res);
-    else logana_send_error(res, CWIST_HTTP_NOT_FOUND, "not found");
+    logana_route_request(req, res);
 
     cwist_http_send_response(client_fd, res);
     cwist_http_response_destroy(res);
     cwist_http_request_destroy(req);
     cwist_free(buffer);
     close(client_fd);
+}
+
+static void logana_https_handler(cwist_https_connection *conn, void *arg) {
+    (void)arg;
+    if (!conn) return;
+
+    cwist_http_request *req = cwist_https_receive_request(conn);
+    if (!req) return;
+
+    const char *path = req->path && req->path->data ? req->path->data : "/";
+    if (req->method == CWIST_HTTP_GET && strncmp(path, "/ws/stream", 10) == 0) {
+        logana_stream_hub_serve_wss(&g_stream_hub, req, conn);
+        cwist_http_request_destroy(req);
+        return;
+    }
+
+    cwist_http_response *res = cwist_http_response_create();
+    if (res) {
+        cwist_http_header_add(&res->headers, "Connection", "close");
+        res->keep_alive = false;
+        logana_route_request(req, res);
+        cwist_https_send_response(conn, res);
+        cwist_http_response_destroy(res);
+    }
+
+    cwist_http_request_destroy(req);
 }
 
 int logana_server_run(logana_engine_t *engine, const logana_server_opts_t *opts) {
@@ -476,19 +611,51 @@ int logana_server_run(logana_engine_t *engine, const logana_server_opts_t *opts)
     signal(SIGINT, logana_signal_handler);
     signal(SIGTERM, logana_signal_handler);
 
+    logana_proto_schema_init();
+
+    const char *tsdb_path = getenv("LOGANA_TSDB_PATH");
+    if (!tsdb_path) tsdb_path = "./logana_tsdb.sqlite";
+    const char *ret_env = getenv("LOGANA_TSDB_RETENTION_HOURS");
+    uint64_t retention_h = ret_env ? (uint64_t)strtoull(ret_env, NULL, 10) : 24u;
+    if (logana_tsdb_init(&g_tsdb, tsdb_path, retention_h) == 0) {
+        logana_tsdb_start(&g_tsdb);
+    }
+
     uint16_t tcp_port = logana_env_port("LOGANA_TCP_PORT", 24446);
     uint16_t udp_port = logana_env_port("LOGANA_UDP_PORT", 24447);
     logana_stream_hub_init(&g_stream_hub, tcp_port, udp_port);
+    logana_stream_hub_attach_tsdb(&g_stream_hub, &g_tsdb);
     logana_stream_hub_start(&g_stream_hub);
 
-    cwist_server_config config = {
-        .use_forking = false,
-        .use_threading = true,
-        .use_epoll = false,
-    };
-    cwist_http_server_loop(server_fd, &config, logana_http_handler, NULL);
+    const char *tls_cert = getenv("LOGANA_TLS_CERT");
+    const char *tls_key = getenv("LOGANA_TLS_KEY");
+    if (tls_cert && *tls_cert && tls_key && *tls_key) {
+        cwist_https_context *tls_ctx = NULL;
+        cwist_error_t terr = cwist_https_init_context(&tls_ctx, tls_cert, tls_key);
+        if (terr.error.err_i16 == 0 && tls_ctx) {
+            fprintf(stderr, "[server] native TLS enabled (HTTPS + WSS) on :%u\n", opts->port);
+            cwist_https_server_loop(server_fd, tls_ctx, logana_https_handler, NULL);
+            cwist_https_destroy_context(tls_ctx);
+        } else {
+            fprintf(stderr, "[server] TLS init failed; falling back to plain HTTP/WS\n");
+            cwist_server_config config = {
+                .use_forking = false,
+                .use_threading = true,
+                .use_epoll = false,
+            };
+            cwist_http_server_loop(server_fd, &config, logana_http_handler, NULL);
+        }
+    } else {
+        cwist_server_config config = {
+            .use_forking = false,
+            .use_threading = true,
+            .use_epoll = false,
+        };
+        cwist_http_server_loop(server_fd, &config, logana_http_handler, NULL);
+    }
 
     logana_stream_hub_stop(&g_stream_hub);
+    logana_tsdb_stop(&g_tsdb);
     close(server_fd);
     return 0;
 }

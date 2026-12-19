@@ -15,7 +15,7 @@ CWIST_SYSTEM_SQLITE ?= 0
 CWIST_MAKE_ARGS ?= $(if $(filter 1,$(CWIST_SYSTEM_SQLITE)),CWIST_DB=0,)
 CWIST_SQLITE_STAMP := $(CWIST_ROOT)/.logana-cwist-sqlite-ready
 
-SRCDIRS  := . src src/core src/analysis src/analysis/pipeline src/analysis/strategy src/analysis/metrics src/render src/server src/utils
+SRCDIRS  := . src src/core src/analysis src/analysis/pipeline src/analysis/strategy src/analysis/metrics src/render src/server src/storage src/utils
 ifeq ($(USE_SYSTEM_CWIST),1)
 INCDIRS  := . include /usr/local/include /usr/local/include/cwist/vendor
 LIB_DEPS :=

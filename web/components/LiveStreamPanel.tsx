@@ -111,6 +111,43 @@ export function LiveStreamPanel() {
     hiddenRef.current = hiddenKeys;
   }, [hiddenKeys]);
 
+  /* Preload persisted time-series history from cwist ORM SQLite TSDB */
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/stream/history?limit=180")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (cancelled || !data || !data.series) return;
+        const history = historyRef.current;
+        let changed = false;
+        for (const [key, points] of Object.entries(data.series as Record<string, Array<{ ts: number; value: number; min: number; max: number }>>)) {
+          if (!Array.isArray(points) || points.length === 0) continue;
+          const existing = history.get(key) ?? [];
+          if (existing.length > 0) continue;
+          history.set(
+            key,
+            points.slice(-MAX_SAMPLES).map((p) => ({
+              ts: p.ts,
+              value: p.value,
+              min: Number.isFinite(p.min) ? p.min : p.value,
+              max: Number.isFinite(p.max) ? p.max : p.value,
+              displayValue: p.value,
+            }))
+          );
+          changed = true;
+        }
+        if (changed) {
+          setSeriesKeys(Array.from(history.keys()).slice(0, 6));
+        }
+      })
+      .catch(() => {
+        // ignore if TSDB not ready yet
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   /* Single active WebSocket connection with auto-reconnect */
   useEffect(() => {
     let disposed = false;

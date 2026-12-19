@@ -1,4 +1,5 @@
 #include "logana/stream_parser.h"
+#include "logana/proto_schema.h"
 
 #include <cjson/cJSON.h>
 #include <cwist/net/grpc/protobuf.h>
@@ -338,41 +339,63 @@ static int parse_protobuf_buf(const uint8_t *data, size_t len, unsigned depth,
         if (prc == 0) break;
         if (prc < 0) return -1;
 
+        logana_proto_field_def_t def;
+        bool has_def = (depth == 0) && logana_proto_schema_lookup(f.number, &def);
+
         char key[LOGANA_STREAM_MAX_KEY_LEN];
-        if (prefix && *prefix) {
+        if (has_def && def.name[0]) {
+            copy_str_bounded(key, sizeof(key), def.name, strlen(def.name));
+        } else if (prefix && *prefix) {
             snprintf(key, sizeof(key), "%s.f%u", prefix, f.number);
         } else {
             snprintf(key, sizeof(key), "field_%u", f.number);
         }
 
         switch (f.wire_type) {
-            case CWIST_PB_VARINT:
-                add_metric(ev, key, (double)f.varint);
+            case CWIST_PB_VARINT: {
+                double val = (double)f.varint;
+                if (has_def && (def.type == LOGANA_PB_TYPE_SINT32 || def.type == LOGANA_PB_TYPE_SINT64)) {
+                    val = (double)cwist_pb_zigzag_decode(f.varint);
+                } else if (has_def && def.type == LOGANA_PB_TYPE_BOOL) {
+                    val = f.varint ? 1.0 : 0.0;
+                }
+                add_metric(ev, key, val);
                 break;
+            }
             case CWIST_PB_64BIT:
                 if (f.bytes && f.len == 8) {
-                    double d = cwist_pb_load_double(f.bytes);
-                    if (isfinite(d) && fabs(d) < 1e15) {
-                        add_metric(ev, key, d);
-                    } else {
+                    if (has_def && def.type == LOGANA_PB_TYPE_FIXED64) {
                         add_metric(ev, key, (double)cwist_pb_load64_le(f.bytes));
+                    } else {
+                        double d = cwist_pb_load_double(f.bytes);
+                        if (isfinite(d) && fabs(d) < 1e15) {
+                            add_metric(ev, key, d);
+                        } else {
+                            add_metric(ev, key, (double)cwist_pb_load64_le(f.bytes));
+                        }
                     }
                 }
                 break;
             case CWIST_PB_32BIT:
                 if (f.bytes && f.len == 4) {
-                    float fv = cwist_pb_load_float(f.bytes);
-                    if (isfinite(fv) && fabsf(fv) < 1e15f) {
-                        add_metric(ev, key, (double)fv);
-                    } else {
+                    if (has_def && def.type == LOGANA_PB_TYPE_FIXED32) {
                         add_metric(ev, key, (double)cwist_pb_load32_le(f.bytes));
+                    } else {
+                        float fv = cwist_pb_load_float(f.bytes);
+                        if (isfinite(fv) && fabsf(fv) < 1e15f) {
+                            add_metric(ev, key, (double)fv);
+                        } else {
+                            add_metric(ev, key, (double)cwist_pb_load32_le(f.bytes));
+                        }
                     }
                 }
                 break;
             case CWIST_PB_LEN:
                 if (f.bytes && f.len > 0) {
-                    if (is_printable_text(f.bytes, f.len)) {
-                        if (!ev->message[0]) {
+                    if ((has_def && def.type == LOGANA_PB_TYPE_STRING) || is_printable_text(f.bytes, f.len)) {
+                        if (has_def) {
+                            record_kv_string(ev, key, (const char *)f.bytes, f.len);
+                        } else if (!ev->message[0]) {
                             copy_str_bounded(ev->message, sizeof(ev->message),
                                              (const char *)f.bytes, f.len);
                         } else if (!ev->service[0] && f.len < sizeof(ev->service)) {

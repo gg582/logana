@@ -2,6 +2,7 @@
 #define LOGANA_STREAM_HUB_H
 
 #include "logana/stream_parser.h"
+#include "logana/tsdb.h"
 #include <cwist/net/http/http.h>
 #include <cwist/net/websocket/websocket.h>
 
@@ -97,7 +98,17 @@ typedef struct logana_stream_hub {
     /* Connected WebSocket clients */
     pthread_mutex_t ws_lock;
     logana_stream_ws_client_t ws_clients[LOGANA_HUB_MAX_WS_CLIENTS];
+
+    /* Persistent time-series DB (cwist ORM + SQLite FTS5) */
+    logana_tsdb_t *tsdb;
 } logana_stream_hub_t;
+
+void logana_stream_hub_attach_tsdb(logana_stream_hub_t *hub, logana_tsdb_t *tsdb);
+
+/**
+ * @brief Upgrade and serve a TLS WebSocket client on /ws/stream (WSS).
+ */
+void logana_stream_hub_serve_wss(logana_stream_hub_t *hub, cwist_http_request *req, void *https_conn);
 
 int logana_stream_hub_init(logana_stream_hub_t *hub, uint16_t tcp_port, uint16_t udp_port);
 int logana_stream_hub_start(logana_stream_hub_t *hub);
