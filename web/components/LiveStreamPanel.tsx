@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { BurstTester } from "./BurstTester";
 
 type StreamStats = {
   tcp: number;
@@ -105,7 +106,7 @@ export function LiveStreamPanel() {
   const [recent, setRecent] = useState<RecentEvent[]>([]);
   const [seriesKeys, setSeriesKeys] = useState<string[]>([]);
   const [hiddenKeys, setHiddenKeys] = useState<Record<string, boolean>>({});
-  const [bursting, setBursting] = useState(false);
+  const [showTester, setShowTester] = useState(false);
 
   const [sourceUrl, setSourceUrl] = useState("");
   const [sourceFormat, setSourceFormat] = useState("auto");
@@ -384,7 +385,7 @@ export function LiveStreamPanel() {
             ctx.textAlign = "center";
             ctx.font = "500 13px inherit";
             ctx.fillText(
-              "Waiting for live stream events (TCP / UDP / HTTP / WS)… Click 'Send Test Burst' to preview.",
+              "Waiting for live stream events (Connect an external source above or open Burst Tester)…",
               w / 2,
               h / 2
             );
@@ -503,37 +504,6 @@ export function LiveStreamPanel() {
     }
   };
 
-  /* Sends mixed JSON / XML / KV events over the active WS for instant visual verification */
-  const sendTestBurst = () => {
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN || bursting) return;
-    setBursting(true);
-    let step = 0;
-    const timer = setInterval(() => {
-      if (ws.readyState !== WebSocket.OPEN || step >= 24) {
-        clearInterval(timer);
-        setBursting(false);
-        return;
-      }
-      const phase = step * 0.45;
-      const lat = +(42 + Math.sin(phase) * 26 + (step === 11 ? 58 : Math.random() * 6)).toFixed(2);
-      const cpu = +(35 + Math.cos(phase * 0.8) * 18 + Math.random() * 5).toFixed(2);
-      const rps = +(180 + Math.sin(phase * 0.6) * 65 + Math.random() * 14).toFixed(1);
-      const lvl = step === 11 ? "ERROR" : lat > 64 ? "WARN" : "INFO";
-
-      if (step % 3 === 0) {
-        ws.send(JSON.stringify({ level: lvl, service: "auth-api", latency_ms: lat, cpu_util: cpu, rps }));
-      } else if (step % 3 === 1) {
-        ws.send(
-          `<event level="${lvl}" service="payment-v2"><latency_ms>${lat}</latency_ms><cpu_util>${cpu}</cpu_util><rps>${rps}</rps><message>xml telemetry tick ${step}</message></event>`
-        );
-      } else {
-        ws.send(`level=${lvl} service=mesh-router latency_ms=${lat} cpu_util=${cpu} rps=${rps} msg="kv tick ${step}"`);
-      }
-      step++;
-    }, 90);
-  };
-
   return (
     <div className="live-panel">
       <form className="source-connect-form" onSubmit={connectExternalSource}>
@@ -630,13 +600,14 @@ export function LiveStreamPanel() {
 
         <button
           type="button"
-          className="button"
-          onClick={sendTestBurst}
-          disabled={connState !== "live" || bursting}
+          className={`ghost-button ${showTester ? "is-selected" : ""}`}
+          onClick={() => setShowTester((v) => !v)}
         >
-          {bursting ? "Streaming…" : "Send Test Burst"}
+          {showTester ? "Hide Burst Tester" : "Burst Tester"}
         </button>
       </div>
+
+      {showTester && <BurstTester wsRef={wsRef} wsLive={connState === "live"} sources={sources} />}
 
       <div className="live-counters">
         <div className="live-stat"><span>TCP :{stats.tcpPort}</span><strong>{stats.tcp}</strong></div>

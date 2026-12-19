@@ -208,21 +208,31 @@ static void *ws_pull_worker(void *arg) {
         CURLcode rc = curl_easy_perform(curl);
         if (rc != CURLE_OK) {
             set_error(e, curl_easy_strerror(rc));
-            curl_easy_cleanup(curl);
+            pthread_mutex_lock(&e->send_lock);
+        e->active_curl = NULL;
+        pthread_mutex_unlock(&e->send_lock);
+        curl_easy_cleanup(curl);
             sleep_ms_interruptible(e, 2000u);
             continue;
         }
 
         atomic_store(&e->state, LOGANA_SRC_STATE_CONNECTED);
         e->last_error[0] = '\0';
+        pthread_mutex_lock(&e->send_lock);
+        e->active_curl = curl;
+        pthread_mutex_unlock(&e->send_lock);
 
         size_t accum = 0;
         while (atomic_load(&e->running)) {
             size_t rlen = 0;
             const struct curl_ws_frame *meta = NULL;
-            CURLcode rrc = curl_ws_recv(curl, frame_buf + accum,
-                                        LOGANA_STREAM_MAX_PAYLOAD - accum,
-                                        &rlen, &meta);
+            CURLcode rrc = CURLE_AGAIN;
+            if (pthread_mutex_trylock(&e->send_lock) == 0) {
+                rrc = curl_ws_recv(curl, frame_buf + accum,
+                                   LOGANA_STREAM_MAX_PAYLOAD - accum,
+                                   &rlen, &meta);
+                pthread_mutex_unlock(&e->send_lock);
+            }
             if (rrc == CURLE_AGAIN) {
                 sleep_ms_interruptible(e, 20u);
                 continue;
@@ -252,6 +262,9 @@ static void *ws_pull_worker(void *arg) {
             }
         }
 
+        pthread_mutex_lock(&e->send_lock);
+        e->active_curl = NULL;
+        pthread_mutex_unlock(&e->send_lock);
         curl_easy_cleanup(curl);
         if (atomic_load(&e->running)) {
             sleep_ms_interruptible(e, 1500u);
@@ -458,6 +471,7 @@ void logana_sources_init(logana_source_manager_t *mgr, logana_stream_hub_t *hub)
     pthread_mutex_init(&mgr->lock, NULL);
     for (size_t i = 0; i < LOGANA_MAX_SOURCES; ++i) {
         mgr->entries[i].sock_fd = -1;
+        pthread_mutex_init(&mgr->entries[i].send_lock, NULL);
     }
 }
 
@@ -505,6 +519,7 @@ uint64_t logana_sources_add(logana_source_manager_t *mgr,
     slot->format = format;
     slot->interval_ms = interval_ms;
     slot->sock_fd = -1;
+    slot->active_curl = NULL;
     slot->mgr = mgr;
     snprintf(slot->url, sizeof(slot->url), "%s", url);
     atomic_init(&slot->state, LOGANA_SRC_STATE_CONNECTING);
@@ -559,6 +574,139 @@ bool logana_sources_remove(logana_source_manager_t *mgr, uint64_t id) {
     return true;
 }
 
+int logana_sources_send(logana_source_manager_t *mgr, uint64_t id,
+                        const uint8_t *data, size_t len, bool is_binary,
+                        char *err_buf, size_t err_cap) {
+    if (!mgr || id == 0 || !data || len == 0 || len > LOGANA_STREAM_MAX_PAYLOAD) {
+        if (err_buf) snprintf(err_buf, err_cap, "invalid send parameters");
+        return -1;
+    }
+
+    pthread_mutex_lock(&mgr->lock);
+    logana_source_entry_t *e = NULL;
+    for (size_t i = 0; i < LOGANA_MAX_SOURCES; ++i) {
+        if (mgr->entries[i].in_use && mgr->entries[i].id == id) {
+            e = &mgr->entries[i];
+            break;
+        }
+    }
+    if (!e) {
+        pthread_mutex_unlock(&mgr->lock);
+        if (err_buf) snprintf(err_buf, err_cap, "source not found");
+        return -1;
+    }
+
+    logana_source_kind_t kind = e->kind;
+    char url[512];
+    snprintf(url, sizeof(url), "%s", e->url);
+    int fd = e->sock_fd;
+    pthread_mutex_unlock(&mgr->lock);
+
+    if (kind == LOGANA_SRC_HTTP) {
+        CURL *curl = curl_easy_init();
+        if (!curl) {
+            if (err_buf) snprintf(err_buf, err_cap, "curl init failed");
+            return -1;
+        }
+        struct curl_slist *hdrs = NULL;
+        hdrs = curl_slist_append(hdrs, is_binary ? "Content-Type: application/x-protobuf" : "Content-Type: text/plain");
+        curl_easy_setopt(curl, CURLOPT_URL, url);
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, data);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)len);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L);
+        CURLcode rc = curl_easy_perform(curl);
+        long code = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+        curl_slist_free_all(hdrs);
+        curl_easy_cleanup(curl);
+        if (rc != CURLE_OK || code >= 400) {
+            if (err_buf) snprintf(err_buf, err_cap, rc != CURLE_OK ? curl_easy_strerror(rc) : "HTTP error");
+            return -1;
+        }
+        return 0;
+    }
+
+    if (kind == LOGANA_SRC_WS) {
+        pthread_mutex_lock(&e->send_lock);
+        CURL *ws_curl = (CURL *)e->active_curl;
+        if (!ws_curl) {
+            pthread_mutex_unlock(&e->send_lock);
+            if (err_buf) snprintf(err_buf, err_cap, "ws source not connected");
+            return -1;
+        }
+        size_t sent = 0;
+        CURLcode rc = curl_ws_send(ws_curl, data, len, &sent, 0, is_binary ? CURLWS_BINARY : CURLWS_TEXT);
+        pthread_mutex_unlock(&e->send_lock);
+        if (rc != CURLE_OK) {
+            if (err_buf) snprintf(err_buf, err_cap, "%s", curl_easy_strerror(rc));
+            return -1;
+        }
+        return 0;
+    }
+
+    if (kind == LOGANA_SRC_TCP) {
+        if (fd < 0) {
+            if (err_buf) snprintf(err_buf, err_cap, "tcp source not connected");
+            return -1;
+        }
+        ssize_t r = -1;
+        pthread_mutex_lock(&e->send_lock);
+        if (is_binary) {
+            uint8_t hdr[4] = {
+                (uint8_t)((len >> 24) & 0xFF),
+                (uint8_t)((len >> 16) & 0xFF),
+                (uint8_t)((len >> 8) & 0xFF),
+                (uint8_t)(len & 0xFF),
+            };
+            r = send(fd, hdr, 4, MSG_NOSIGNAL);
+            if (r == 4) r = send(fd, data, len, MSG_NOSIGNAL);
+        } else {
+            r = send(fd, data, len, MSG_NOSIGNAL);
+            if (r >= 0 && data[len - 1] != '\n') (void)send(fd, "\n", 1, MSG_NOSIGNAL);
+        }
+        pthread_mutex_unlock(&e->send_lock);
+        if (r < 0) {
+            if (err_buf) snprintf(err_buf, err_cap, "%s", strerror(errno));
+            return -1;
+        }
+        return 0;
+    }
+
+    if (kind == LOGANA_SRC_UDP) {
+        char host[256] = {0}, port[16] = {0};
+        if (!parse_host_port(url + 6, host, sizeof(host), port, sizeof(port))) {
+            if (err_buf) snprintf(err_buf, err_cap, "invalid udp target");
+            return -1;
+        }
+        int pnum = atoi(port);
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons((uint16_t)pnum);
+        if (strcmp(host, "0.0.0.0") == 0 || strcmp(host, "*") == 0) {
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        } else if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        }
+        int sfd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (sfd < 0) {
+            if (err_buf) snprintf(err_buf, err_cap, "%s", strerror(errno));
+            return -1;
+        }
+        ssize_t n = sendto(sfd, data, len, 0, (struct sockaddr *)&addr, sizeof(addr));
+        close(sfd);
+        if (n < 0) {
+            if (err_buf) snprintf(err_buf, err_cap, "%s", strerror(errno));
+            return -1;
+        }
+        return 0;
+    }
+
+    return -1;
+}
+
 void logana_sources_stop_all(logana_source_manager_t *mgr) {
     pthread_mutex_lock(&mgr->lock);
     for (size_t i = 0; i < LOGANA_MAX_SOURCES; ++i) {
@@ -575,6 +723,7 @@ void logana_sources_stop_all(logana_source_manager_t *mgr) {
             mgr->entries[i].started = false;
             mgr->entries[i].in_use = false;
         }
+        pthread_mutex_destroy(&mgr->entries[i].send_lock);
     }
     pthread_mutex_destroy(&mgr->lock);
 }

@@ -45,6 +45,8 @@ typedef struct logana_source_entry {
     _Atomic uint64_t errors;
 
     int sock_fd;
+    void *active_curl; /* CURL * when WS worker is connected */
+    pthread_mutex_t send_lock;
     pthread_t thread;
     bool started;
     struct logana_source_manager *mgr;
@@ -72,6 +74,9 @@ uint64_t logana_sources_add(logana_source_manager_t *mgr,
                             char *err_buf, size_t err_cap);
 
 bool logana_sources_remove(logana_source_manager_t *mgr, uint64_t id);
+int logana_sources_send(logana_source_manager_t *mgr, uint64_t id,
+                        const uint8_t *data, size_t len, bool is_binary,
+                        char *err_buf, size_t err_cap);
 char *logana_sources_list_json(logana_source_manager_t *mgr);
 
 #ifdef __cplusplus

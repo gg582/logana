@@ -244,6 +244,37 @@ static void logana_handle_sources_add(cwist_http_request *req, cwist_http_respon
     logana_send_json(res, CWIST_HTTP_CREATED, json);
 }
 
+static void logana_handle_sources_send(cwist_http_request *req, cwist_http_response *res) {
+    const char *path = req->path && req->path->data ? req->path->data : "";
+    const char *prefix = "/sources/";
+    const char *suffix = "/send";
+    size_t plen = strlen(prefix), slen = strlen(suffix), len = strlen(path);
+    if (len <= plen + slen || strncmp(path, prefix, plen) != 0 || strcmp(path + len - slen, suffix) != 0) {
+        logana_send_error(res, CWIST_HTTP_BAD_REQUEST, "invalid send path");
+        return;
+    }
+    char id_buf[32] = {0};
+    size_t id_len = len - plen - slen;
+    if (id_len >= sizeof(id_buf)) {
+        logana_send_error(res, CWIST_HTTP_BAD_REQUEST, "invalid source id");
+        return;
+    }
+    memcpy(id_buf, path + plen, id_len);
+    uint64_t id = (uint64_t)strtoull(id_buf, NULL, 10);
+    if (id == 0 || !req->body || !req->body->data || req->body->size == 0) {
+        logana_send_error(res, CWIST_HTTP_BAD_REQUEST, "body is required");
+        return;
+    }
+    char *ct = req->headers ? cwist_http_header_get(req->headers, "Content-Type") : NULL;
+    bool is_binary = ct && (strstr(ct, "protobuf") || strstr(ct, "octet-stream"));
+    char err_msg[160] = {0};
+    if (logana_sources_send(&g_sources, id, (const uint8_t *)req->body->data, req->body->size, is_binary, err_msg, sizeof(err_msg)) != 0) {
+        logana_send_error(res, CWIST_HTTP_BAD_REQUEST, err_msg[0] ? err_msg : "send failed");
+        return;
+    }
+    logana_set_response(res, CWIST_HTTP_OK, "application/json", "{\"ok\":true}");
+}
+
 static void logana_handle_sources_delete(cwist_http_request *req, cwist_http_response *res) {
     const char *path = req->path && req->path->data ? req->path->data : "";
     const char *prefix = "/sources/";
@@ -598,6 +629,7 @@ static void logana_route_request(cwist_http_request *req, cwist_http_response *r
     else if (req->method == CWIST_HTTP_POST && strcmp(path, "/schema/descriptor") == 0) logana_handle_schema_descriptor(req, res);
     else if (req->method == CWIST_HTTP_GET && strcmp(path, "/sources") == 0) logana_handle_sources_list(req, res);
     else if (req->method == CWIST_HTTP_POST && strcmp(path, "/sources") == 0) logana_handle_sources_add(req, res);
+    else if (req->method == CWIST_HTTP_POST && strncmp(path, "/sources/", 9) == 0 && strstr(path, "/send") != NULL) logana_handle_sources_send(req, res);
     else if (req->method == CWIST_HTTP_DELETE && strncmp(path, "/sources/", 9) == 0) logana_handle_sources_delete(req, res);
     else if (req->method == CWIST_HTTP_POST && strcmp(path, "/ingest") == 0) logana_handle_ingest(req, res);
     else if (req->method == CWIST_HTTP_GET && strstr(path, "/status") != NULL) logana_handle_status(req, res);
