@@ -3,6 +3,7 @@
 import { Children, isValidElement, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   parseLogStream,
+  rebuildDataset,
   type HistogramBar,
   type SeriesChart,
   type ScatterSeries,
@@ -10,6 +11,14 @@ import {
   type FieldSchema,
   type ParsedLogDataset,
 } from "../lib/log-parser";
+import { ThemeToggle, useTheme } from "../components/ThemeToggle";
+import {
+  EMPTY_FILTER,
+  FilterBar,
+  resolveTimeRange,
+  type GlobalFilterState,
+} from "../components/FilterBar";
+import { LogsExplorer } from "../components/LogsExplorer";
 
 const SAMPLE = `{"timestamp":"2026-05-31T18:00:01.000Z","level":"INFO","service":"auth-api","latency_ms":20.0,"http_status":200,"active_users":1400,"cpu_util":40.0,"mem_rss_mb":512.0}
 {"timestamp":"2026-05-31T18:00:02.000Z","level":"INFO","service":"payment-v2","latency_ms":110.3,"http_status":200,"active_users":451,"cpu_util":30.1,"mem_rss_mb":1024.0}
@@ -796,7 +805,7 @@ function FitText({
 
 /* ─────────── React components ─────────── */
 
-type WindowKey = "input" | "runState" | "analysis" | "schema" | "rules";
+type WindowKey = "input" | "runState" | "analysis" | "explorer" | "schema" | "rules";
 
 function AnimatedWindow({
   show,
@@ -923,20 +932,29 @@ function WindowShell({
 function Dock({
   windows,
   onToggle,
+  theme,
+  onToggleTheme,
+  themeMounted,
 }: {
   windows: Record<WindowKey, boolean>;
   onToggle: (key: WindowKey) => void;
+  theme: "dark" | "light";
+  onToggleTheme: () => void;
+  themeMounted: boolean;
 }) {
   const items: { key: WindowKey; label: string }[] = [
     { key: "input", label: "Input" },
     { key: "runState", label: "State" },
     { key: "analysis", label: "Output" },
+    { key: "explorer", label: "Logs" },
     { key: "schema", label: "Schema" },
     { key: "rules", label: "Rules" },
   ];
 
+  const isLight = themeMounted && theme === "light";
+
   return (
-    <nav className="dock">
+    <nav className="dock" aria-label="Workspace dock">
       {items.map((item) => (
         <button
           key={item.key}
@@ -948,6 +966,17 @@ function Dock({
           <span className="dock-label">{item.label}</span>
         </button>
       ))}
+      <span className="dock-divider" aria-hidden="true" />
+      <button
+        type="button"
+        className="dock-item"
+        onClick={onToggleTheme}
+        title={isLight ? "Switch to dark glass" : "Switch to light glass"}
+        aria-label={isLight ? "Switch to dark glass" : "Switch to light glass"}
+      >
+        <span style={{ fontSize: 13, lineHeight: 1 }} aria-hidden="true">{isLight ? "☀" : "☾"}</span>
+        <span className="dock-label">{isLight ? "Light" : "Dark"}</span>
+      </button>
     </nav>
   );
 }
@@ -986,7 +1015,15 @@ function ChartCard({
   );
 }
 
-function HistogramChart({ bars }: { bars: HistogramBar[] }) {
+function HistogramChart({
+  bars,
+  activeLabel,
+  onSelectBar,
+}: {
+  bars: HistogramBar[];
+  activeLabel?: string;
+  onSelectBar?: (label: string) => void;
+}) {
   const max = Math.max(...bars.map((bar) => bar.value), 1);
   const [mounted, setMounted] = useState(false);
   useEffect(() => {
@@ -994,29 +1031,60 @@ function HistogramChart({ bars }: { bars: HistogramBar[] }) {
     return () => clearTimeout(t);
   }, [bars]);
 
+  if (bars.length === 0) {
+    return <div className="explorer-empty">No categorical data in current filter.</div>;
+  }
+
   return (
     <div className="histogram">
-      {bars.map((bar, i) => (
-        <div className="histogram-bar" key={bar.label} style={{ opacity: mounted ? 1 : 0, transition: `opacity 0.4s ease ${i * 40}ms` }}>
-          <span>{bar.label}</span>
-          <div className="histogram-track">
-            <div className="histogram-fill" style={{ width: mounted ? `${(bar.value / max) * 100}%` : "0%" }} />
+      {bars.map((bar, i) => {
+        const isActive = activeLabel === bar.label;
+        return (
+          <div
+            className="histogram-bar"
+            key={bar.label}
+            role={onSelectBar ? "button" : undefined}
+            tabIndex={onSelectBar ? 0 : undefined}
+            title={onSelectBar ? `Filter by ${bar.label}` : undefined}
+            onClick={() => onSelectBar?.(bar.label)}
+            onKeyDown={(e) => {
+              if (onSelectBar && (e.key === "Enter" || e.key === " ")) {
+                e.preventDefault();
+                onSelectBar(bar.label);
+              }
+            }}
+            style={{
+              opacity: mounted ? 1 : 0,
+              transition: `opacity 0.4s ease ${i * 40}ms, background 0.15s ease`,
+              background: isActive ? "var(--accent-tint)" : undefined,
+              cursor: onSelectBar ? "pointer" : "default",
+            }}
+          >
+            <span>{bar.label}</span>
+            <div className="histogram-track">
+              <div className="histogram-fill" style={{ width: mounted ? `${(bar.value / max) * 100}%` : "0%" }} />
+            </div>
+            <strong><FitText minFontSize={12}>{bar.value}</FitText></strong>
           </div>
-          <strong><FitText minFontSize={12}>{bar.value}</FitText></strong>
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }
 
 function LineChart({ series }: { series: SeriesChart }) {
   const pathRef = useRef<SVGPathElement | null>(null);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [tooltipPos, setTooltipPos] = useState({ x: 0, y: 0 });
+  const gradId = useId();
+
   const width = 700;
-  const height = 240;
-  const left = 16;
-  const right = 16;
-  const top = 16;
-  const bottom = 26;
+  const height = 248;
+  const left = 48;
+  const right = 18;
+  const top = 18;
+  const bottom = 30;
   const innerWidth = width - left - right;
   const innerHeight = height - top - bottom;
   const range = series.max - series.min || 1;
@@ -1028,6 +1096,10 @@ function LineChart({ series }: { series: SeriesChart }) {
   });
 
   const path = points.map((point, index) => `${index === 0 ? "M" : "L"} ${point.x} ${point.y}`).join(" ");
+  const areaPath =
+    points.length > 0
+      ? `${path} L ${points[points.length - 1].x} ${top + innerHeight} L ${points[0].x} ${top + innerHeight} Z`
+      : "";
 
   useEffect(() => {
     const el = pathRef.current;
@@ -1036,27 +1108,126 @@ function LineChart({ series }: { series: SeriesChart }) {
     el.style.strokeDasharray = `${len}`;
     el.style.strokeDashoffset = `${len}`;
     el.getBoundingClientRect();
-    el.style.transition = "stroke-dashoffset 1.2s cubic-bezier(0.16, 1, 0.3, 1)";
+    el.style.transition = "stroke-dashoffset 1s cubic-bezier(0.16, 1, 0.3, 1)";
     el.style.strokeDashoffset = "0";
   }, [path]);
 
+  const activePoint = hoverIdx !== null ? points[hoverIdx] : null;
+  const yTicks = [0, 0.5, 1];
+
+  const handleMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (points.length === 0) return;
+    const svgRect = e.currentTarget.getBoundingClientRect();
+    const wrapRect = wrapRef.current?.getBoundingClientRect();
+    const relX = ((e.clientX - svgRect.left) / Math.max(svgRect.width, 1)) * width;
+    let best = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < points.length; i++) {
+      const d = Math.abs(points[i].x - relX);
+      if (d < bestDist) {
+        bestDist = d;
+        best = i;
+      }
+    }
+    setHoverIdx(best);
+    setTooltipPos({
+      x: e.clientX - (wrapRect?.left ?? 0),
+      y: e.clientY - (wrapRect?.top ?? 0),
+    });
+  };
+
   return (
-    <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${series.key} line chart`}>
-      <path className="chart-grid" d={`M ${left} ${top + innerHeight} H ${width - right}`} />
-      <path ref={pathRef} d={path} fill="none" stroke={series.color} strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round" />
-      {points.map((point, i) => (
-        <circle className="chart-point" key={`${series.key}-${point.label}`} cx={point.x} cy={point.y} r="3.5" fill={series.color} style={{ transitionDelay: `${i * 25}ms` }} />
-      ))}
-    </svg>
+    <div ref={wrapRef} style={{ position: "relative", width: "100%" }}>
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        role="img"
+        aria-label={`${series.key} line chart`}
+        onMouseMove={handleMove}
+        onMouseLeave={() => setHoverIdx(null)}
+        style={{ cursor: "crosshair" }}
+      >
+        <defs>
+          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={series.color} stopOpacity="0.28" />
+            <stop offset="100%" stopColor={series.color} stopOpacity="0.01" />
+          </linearGradient>
+        </defs>
+        {yTicks.map((ratio) => {
+          const y = top + innerHeight - ratio * innerHeight;
+          const val = series.min + ratio * range;
+          return (
+            <g key={ratio}>
+              <line
+                className="chart-grid"
+                x1={left}
+                y1={y}
+                x2={width - right}
+                y2={y}
+                strokeDasharray={ratio === 0 ? undefined : "4 6"}
+              />
+              <text className="chart-axis-text" x={left - 8} y={y + 4} textAnchor="end" fontSize="10.5">
+                {Math.abs(val) >= 100 ? val.toFixed(0) : val.toFixed(1)}
+              </text>
+            </g>
+          );
+        })}
+        {areaPath && <path d={areaPath} fill={`url(#${gradId})`} />}
+        <path ref={pathRef} d={path} fill="none" stroke={series.color} strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round" />
+        {activePoint && (
+          <>
+            <line
+              x1={activePoint.x}
+              y1={top}
+              x2={activePoint.x}
+              y2={top + innerHeight}
+              stroke="var(--chart-crosshair)"
+              strokeWidth="1.5"
+              strokeDasharray="4 4"
+            />
+            <circle cx={activePoint.x} cy={activePoint.y} r="7" fill={series.color} opacity="0.26" />
+            <circle cx={activePoint.x} cy={activePoint.y} r="4.5" fill={series.color} stroke="var(--chart-dot-ring)" strokeWidth="2" />
+          </>
+        )}
+        {points.length <= 28 &&
+          points.map((point, i) => (
+            <circle
+              className="chart-point"
+              key={`${series.key}-${i}`}
+              cx={point.x}
+              cy={point.y}
+              r={hoverIdx === i ? 5 : 3}
+              fill={series.color}
+              opacity={hoverIdx === null || hoverIdx === i ? 0.92 : 0.4}
+            />
+          ))}
+      </svg>
+      {activePoint && (
+        <div
+          className="glass-tooltip"
+          style={{
+            left: Math.min(tooltipPos.x + 14, (wrapRef.current?.clientWidth ?? 320) - 180),
+            top: Math.max(8, tooltipPos.y - 54),
+          }}
+        >
+          <div className="donut-tooltip-head">{series.key}</div>
+          <div className="donut-tooltip-line">value: <strong>{activePoint.value.toFixed(2)}</strong></div>
+          <div className="donut-tooltip-line">{activePoint.label}</div>
+        </div>
+      )}
+    </div>
   );
 }
 
 function ScatterChart({ scatter }: { scatter: ScatterSeries }) {
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const [hovered, setHovered] = useState<{ x: number; y: number; label: string } | null>(null);
+  const [tooltipPos, setTooltipPos] = useState({ x: 0, y: 0 });
+
   const width = 700;
   const height = 280;
-  const left = 44;
-  const right = 16;
-  const top = 16;
+  const left = 48;
+  const right = 18;
+  const top = 18;
   const bottom = 36;
   const innerWidth = width - left - right;
   const innerHeight = height - top - bottom;
@@ -1070,24 +1241,64 @@ function ScatterChart({ scatter }: { scatter: ScatterSeries }) {
   const spanY = maxY - minY || 1;
 
   const points = scatter.points.map((p) => ({
+    raw: p,
     x: left + ((p.x - minX) / spanX) * innerWidth,
     y: top + innerHeight - ((p.y - minY) / spanY) * innerHeight,
   }));
 
   return (
-    <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${scatter.key} scatter`}>
-      <text x={left} y={top - 2} fill="#9b92c4" fontSize="12" fontFamily="ui-monospace, monospace">
-        {scatter.yKey}
-      </text>
-      <text x={width - right} y={height - 8} textAnchor="end" fill="#9b92c4" fontSize="12" fontFamily="ui-monospace, monospace">
-        {scatter.xKey}
-      </text>
-      <line x1={left} y1={top + innerHeight} x2={width - right} y2={top + innerHeight} stroke="#3a3050" strokeWidth="1.5" />
-      <line x1={left} y1={top} x2={left} y2={top + innerHeight} stroke="#3a3050" strokeWidth="1.5" />
-      {points.map((p, i) => (
-        <circle className="scatter-point" key={i} cx={p.x} cy={p.y} r="3.5" fill={scatter.color} opacity="0.85" />
-      ))}
-    </svg>
+    <div ref={wrapRef} style={{ position: "relative", width: "100%" }}>
+      <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${scatter.key} scatter`}>
+        <text className="chart-axis-text" x={left} y={top - 4} fontSize="11">
+          {scatter.yKey}
+        </text>
+        <text className="chart-axis-text" x={width - right} y={height - 8} textAnchor="end" fontSize="11">
+          {scatter.xKey}
+        </text>
+        <line className="chart-grid" x1={left} y1={top + innerHeight} x2={width - right} y2={top + innerHeight} />
+        <line className="chart-grid" x1={left} y1={top} x2={left} y2={top + innerHeight} />
+        {points.map((p, i) => {
+          const isActive = hovered === p.raw;
+          return (
+            <circle
+              className="scatter-point"
+              key={i}
+              cx={p.x}
+              cy={p.y}
+              r={isActive ? 6.5 : 3.8}
+              fill={scatter.color}
+              opacity={hovered === null || isActive ? 0.88 : 0.35}
+              stroke={isActive ? "var(--chart-dot-ring)" : "none"}
+              strokeWidth={isActive ? 2 : 0}
+              onMouseEnter={(e) => {
+                setHovered(p.raw);
+                const rect = wrapRef.current?.getBoundingClientRect();
+                setTooltipPos({ x: e.clientX - (rect?.left ?? 0), y: e.clientY - (rect?.top ?? 0) });
+              }}
+              onMouseMove={(e) => {
+                const rect = wrapRef.current?.getBoundingClientRect();
+                setTooltipPos({ x: e.clientX - (rect?.left ?? 0), y: e.clientY - (rect?.top ?? 0) });
+              }}
+              onMouseLeave={() => setHovered(null)}
+            />
+          );
+        })}
+      </svg>
+      {hovered && (
+        <div
+          className="glass-tooltip"
+          style={{
+            left: Math.min(tooltipPos.x + 14, (wrapRef.current?.clientWidth ?? 320) - 190),
+            top: Math.max(8, tooltipPos.y - 54),
+          }}
+        >
+          <div className="donut-tooltip-head">{scatter.key}</div>
+          <div className="donut-tooltip-line">{scatter.xKey}: <strong>{hovered.x.toFixed(2)}</strong></div>
+          <div className="donut-tooltip-line">{scatter.yKey}: <strong>{hovered.y.toFixed(2)}</strong></div>
+          <div className="donut-tooltip-line">{hovered.label}</div>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -1134,7 +1345,7 @@ function InteractiveClusterChart({
   }));
 
   return (
-    <article className="viz-card" style={{ padding: 0 }}>
+    <article className="viz-card viz-card-cluster">
       <div className="viz-head" style={{ padding: "20px 24px 0" }}>
         <div>
           <h3>Clustered Stream Preview</h3>
@@ -1142,14 +1353,14 @@ function InteractiveClusterChart({
         </div>
         <div style={{ display: "flex", gap: 8 }}>
           <button
-            className={`ghost-button ${activeTab === "interactive" ? "dock-active" : ""}`}
+            className={`ghost-button ${activeTab === "interactive" ? "is-selected" : ""}`}
             onClick={() => setActiveTab("interactive")}
           >
             Interactive
           </button>
           {svgMarkup ? (
             <button
-              className={`ghost-button ${activeTab === "engine" ? "dock-active" : ""}`}
+              className={`ghost-button ${activeTab === "engine" ? "is-selected" : ""}`}
               onClick={() => setActiveTab("engine")}
             >
               Backend Render
@@ -1162,24 +1373,24 @@ function InteractiveClusterChart({
         <>
           <div style={{ display: "flex", gap: 8, padding: "12px 24px", flexWrap: "wrap", alignItems: "center" }}>
             <button
-              className={`ghost-button ${filter === null ? "dock-active" : ""}`}
+              className={`ghost-button ${filter === null ? "is-selected" : ""}`}
               onClick={() => setFilter(null)}
-              style={{ fontSize: 13 }}
+              style={{ fontSize: 12.5 }}
             >
               All
             </button>
             {clusterLabels.map((label) => (
               <button
                 key={label}
-                className={`ghost-button ${filter === label ? "dock-active" : ""}`}
+                className={`ghost-button ${filter === label ? "is-selected" : ""}`}
                 onClick={() => setFilter(label === filter ? null : label)}
-                style={{ fontSize: 13 }}
+                style={{ fontSize: 12.5 }}
               >
                 <span
                   style={{
                     display: "inline-block",
-                    width: 10,
-                    height: 10,
+                    width: 9,
+                    height: 9,
                     borderRadius: "50%",
                     background: colors[label % colors.length],
                     marginRight: 6,
@@ -1189,40 +1400,30 @@ function InteractiveClusterChart({
               </button>
             ))}
           </div>
-          <div ref={containerRef} style={{ position: "relative", width: "100%", height: 480, overflow: "hidden" }}>
-            <svg viewBox={`0 0 ${width} ${height}`} style={{ width: "100%", height: "100%" }}>
-              <defs>
-                <linearGradient id="bgGradient" x1="0" x2="1" y1="0" y2="1">
-                  <stop offset="0%" stop-color="#0f0c1a" />
-                  <stop offset="50%" stop-color="#1a1430" />
-                  <stop offset="100%" stop-color="#0d0a18" />
-                </linearGradient>
-              </defs>
-              <rect width={width} height={height} rx={34} fill="url(#bgGradient)" />
+          <div ref={containerRef} style={{ position: "relative", width: "100%", height: 460, overflow: "hidden", borderRadius: "0 0 24px 24px" }}>
+            <svg viewBox={`0 0 ${width} ${height}`} style={{ width: "100%", height: "100%", background: "var(--chart-surface)" }}>
               {Array.from({ length: 10 }).map((_, i) => (
                 <line
                   key={`gx-${i}`}
+                  className="chart-grid"
                   x1={left + (innerWidth * i) / 9}
                   y1={top}
                   x2={left + (innerWidth * i) / 9}
                   y2={top + innerHeight}
-                  stroke="#2d2640"
-                  strokeWidth="1"
                   strokeDasharray="4 6"
-                  opacity={0.5}
+                  opacity={0.7}
                 />
               ))}
               {Array.from({ length: 8 }).map((_, i) => (
                 <line
                   key={`gy-${i}`}
+                  className="chart-grid"
                   x1={left}
                   y1={top + (innerHeight * i) / 7}
                   x2={left + innerWidth}
                   y2={top + (innerHeight * i) / 7}
-                  stroke="#2d2640"
-                  strokeWidth="1"
                   strokeDasharray="4 6"
-                  opacity={0.5}
+                  opacity={0.7}
                 />
               ))}
               {projected.map((p, i) => {
@@ -1301,6 +1502,9 @@ function InteractiveClusterChart({
 
 function HeatmapChart({ cells }: { cells: CorrelationCell[] }) {
   const keys = useMemo(() => Array.from(new Set(cells.flatMap((c) => [c.x, c.y]))).sort(), [cells]);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const [hoveredCell, setHoveredCell] = useState<{ x: string; y: string; value: number } | null>(null);
+  const [tooltipPos, setTooltipPos] = useState({ x: 0, y: 0 });
   if (keys.length === 0) return null;
 
   /* Ergonomic sizing: never let cells get so small that labels collide */
@@ -1326,52 +1530,74 @@ function HeatmapChart({ cells }: { cells: CorrelationCell[] }) {
   };
 
   return (
-    <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label="correlation heatmap">
-      {keys.map((ki, i) =>
-        keys.map((kj, j) => {
-          const cell = cells.find((c) => (c.x === ki && c.y === kj) || (c.x === kj && c.y === ki));
-          const value = i === j ? 1 : cell?.value ?? 0;
-          const x = margin + j * cellSize;
-          const y = margin + i * cellSize;
-          return (
-            <g key={`${ki}-${kj}`}>
-              <rect className="heatmap-cell" x={x + 1} y={y + 1} width={cellSize - 2} height={cellSize - 2} fill={colorFor(value)} rx={6} opacity={0.9} />
-              <text x={x + cellSize / 2} y={y + cellSize / 2 + 4} textAnchor="middle" fill="#fff" fontSize={valueFontSize} fontFamily="ui-monospace, monospace">
-                {value.toFixed(2)}
-              </text>
-            </g>
-          );
-        }),
+    <div ref={wrapRef} style={{ position: "relative", width: "100%" }}>
+      <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label="correlation heatmap">
+        {keys.map((ki, i) =>
+          keys.map((kj, j) => {
+            const cell = cells.find((c) => (c.x === ki && c.y === kj) || (c.x === kj && c.y === ki));
+            const value = i === j ? 1 : cell?.value ?? 0;
+            const x = margin + j * cellSize;
+            const y = margin + i * cellSize;
+            return (
+              <g
+                key={`${ki}-${kj}`}
+                onMouseEnter={(e) => {
+                  setHoveredCell({ x: ki, y: kj, value });
+                  const rect = wrapRef.current?.getBoundingClientRect();
+                  setTooltipPos({ x: e.clientX - (rect?.left ?? 0), y: e.clientY - (rect?.top ?? 0) });
+                }}
+                onMouseMove={(e) => {
+                  const rect = wrapRef.current?.getBoundingClientRect();
+                  setTooltipPos({ x: e.clientX - (rect?.left ?? 0), y: e.clientY - (rect?.top ?? 0) });
+                }}
+                onMouseLeave={() => setHoveredCell(null)}
+              >
+                <rect className="heatmap-cell" x={x + 1} y={y + 1} width={cellSize - 2} height={cellSize - 2} fill={colorFor(value)} rx={8} opacity={0.9} />
+                <text x={x + cellSize / 2} y={y + cellSize / 2 + 4} textAnchor="middle" fill="#ffffff" fontSize={valueFontSize} fontWeight="600" fontFamily="ui-monospace, monospace" style={{ pointerEvents: "none" }}>
+                  {value.toFixed(2)}
+                </text>
+              </g>
+            );
+          }),
+        )}
+        {keys.map((key, i) => (
+          <g key={`label-${key}`}>
+            <text
+              className="chart-label-text"
+              x={margin + i * cellSize + cellSize / 2}
+              y={margin - 10}
+              textAnchor="end"
+              fontSize={labelFontSize}
+              transform={`rotate(-45, ${margin + i * cellSize + cellSize / 2}, ${margin - 10})`}
+            >
+              {key}
+            </text>
+            <text
+              className="chart-axis-text"
+              x={margin - 12}
+              y={margin + i * cellSize + cellSize / 2 + 4}
+              textAnchor="end"
+              fontSize={labelFontSize}
+            >
+              {key}
+            </text>
+          </g>
+        ))}
+      </svg>
+      {hoveredCell && (
+        <div
+          className="glass-tooltip"
+          style={{
+            left: Math.min(tooltipPos.x + 14, (wrapRef.current?.clientWidth ?? 320) - 190),
+            top: Math.max(8, tooltipPos.y - 52),
+          }}
+        >
+          <div className="donut-tooltip-head">Pearson r</div>
+          <div className="donut-tooltip-line">{hoveredCell.x} × {hoveredCell.y}</div>
+          <div className="donut-tooltip-line">r = <strong>{hoveredCell.value.toFixed(3)}</strong></div>
+        </div>
       )}
-      {keys.map((key, i) => (
-        <g key={`label-${key}`}>
-          {/* Top labels: rotated -45° so they never overlap horizontally */}
-          <text
-            x={margin + i * cellSize + cellSize / 2}
-            y={margin - 10}
-            textAnchor="end"
-            fill="#d6edf8"
-            fontSize={labelFontSize}
-            fontFamily="ui-monospace, monospace"
-            opacity={1}
-            transform={`rotate(-45, ${margin + i * cellSize + cellSize / 2}, ${margin - 10})`}
-          >
-            {key}
-          </text>
-          {/* Left labels: right-aligned with generous margin */}
-          <text
-            x={margin - 12}
-            y={margin + i * cellSize + cellSize / 2 + 4}
-            textAnchor="end"
-            fill="#9b92c4"
-            fontSize={labelFontSize}
-            fontFamily="ui-monospace, monospace"
-          >
-            {key}
-          </text>
-        </g>
-      ))}
-    </svg>
+    </div>
   );
 }
 
@@ -1434,22 +1660,21 @@ function DonutChart({ bars, samples }: { bars: HistogramBar[]; samples?: Map<str
               y1={cy + radius * Math.sin(s.midAngle)}
               x2={s.lx}
               y2={s.ly}
-              stroke="#3a3050"
-              strokeWidth="1"
+              stroke="var(--chart-grid)"
+              strokeWidth="1.2"
             />
             <text
+              className="chart-axis-text"
               x={s.lx + (Math.cos(s.midAngle) > 0 ? 6 : -6)}
               y={s.ly + 4}
               textAnchor={Math.cos(s.midAngle) > 0 ? "start" : "end"}
-              fill="#9b92c4"
               fontSize="11"
-              fontFamily="ui-monospace, monospace"
             >
               {s.label} {s.value}
             </text>
           </g>
         ))}
-        <text x={cx} y={cy + 5} textAnchor="middle" fill="#f0eaff" fontSize="18" fontFamily="ui-monospace, monospace">
+        <text className="chart-label-text" x={cx} y={cy + 5} textAnchor="middle" fontSize="17" fontWeight="600">
           {bars.length} classes
         </text>
       </svg>
@@ -1611,10 +1836,13 @@ export default function Home() {
   const [status, setStatus] = useState("idle");
   const [result, setResult] = useState<Result | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [filter, setFilter] = useState<GlobalFilterState>(EMPTY_FILTER);
+  const { theme, toggle: toggleTheme, mounted: themeMounted } = useTheme();
   const [windows, setWindows] = useState<Record<WindowKey, boolean>>({
     input: true,
     runState: true,
     analysis: true,
+    explorer: true,
     schema: true,
     rules: true,
   });
@@ -1623,7 +1851,30 @@ export default function Home() {
     setWindows((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const analytics: ParsedLogDataset = useMemo(() => parseLogStream(payload), [payload]);
+  const rawAnalytics: ParsedLogDataset = useMemo(() => parseLogStream(payload), [payload]);
+
+  const analytics: ParsedLogDataset = useMemo(() => {
+    const timeRange = resolveTimeRange(rawAnalytics.rows, filter.timePreset, filter.customTimeRange);
+    return rebuildDataset(rawAnalytics, {
+      severities: filter.severities,
+      entities: filter.entities,
+      search: filter.search,
+      timeRange,
+    });
+  }, [rawAnalytics, filter]);
+
+  const isFiltered = analytics.rows.length !== rawAnalytics.rows.length;
+
+  const errorCount = useMemo(
+    () =>
+      analytics.rows.filter((r) => {
+        const s = r.severity.toUpperCase();
+        return s === "ERROR" || s === "FATAL";
+      }).length,
+    [analytics.rows]
+  );
+
+  const errorRate = analytics.rows.length > 0 ? (errorCount / analytics.rows.length) * 100 : 0;
 
   const insights = useMemo(() => {
     if (!result) return [];
@@ -1854,18 +2105,27 @@ export default function Home() {
   return (
     <main className="app-shell">
       <section className="hero animate-fade-in-up">
-        <div className="eyebrow">Realtime log workbench</div>
-        <h1>Shape-aware parser. Dynamic visuals.</h1>
-        <p>
-          Paste any JSONL, key-value, or unstructured text. The parser infers schemas, detects types, and renders the
-          right chart for each field — scatter, heatmap, donut, line, or histogram.
-        </p>
+        <div className="hero-main">
+          <div className="eyebrow">
+            <span className="eyebrow-dot" aria-hidden="true" />
+            Realtime log workbench
+          </div>
+          <h1>Shape-aware parser. Dynamic visuals.</h1>
+          <p>
+            Paste any JSONL, key-value, or unstructured text. Filter globally across levels and services, inspect raw
+            events in the Explorer, and switch freely between Dark and Light frosted glass.
+          </p>
+        </div>
+        <div className="hero-actions">
+          <ThemeToggle theme={theme} onToggle={toggleTheme} mounted={themeMounted} />
+        </div>
       </section>
 
       <section className="metrics">
         <div className="metric animate-fade-in-up stagger-1">
           <span>Rows</span>
           <strong><FitText minFontSize={14}><AnimatedValue value={analytics.rows.length} /></FitText></strong>
+          {isFiltered ? <span className="metric-sub">of {rawAnalytics.rows.length} total</span> : null}
         </div>
         <div className="metric animate-fade-in-up stagger-2">
           <span>Fields</span>
@@ -1879,7 +2139,21 @@ export default function Home() {
           <span>Correlations</span>
           <strong><FitText minFontSize={14}><AnimatedValue value={analytics.correlations.length} /></FitText></strong>
         </div>
+        <div className="metric animate-fade-in-up stagger-5">
+          <span>Error Rate</span>
+          <strong style={{ color: errorRate >= 10 ? "var(--sev-error)" : errorRate > 0 ? "var(--sev-warn)" : "var(--sev-ok)" }}>
+            <FitText minFontSize={14}><AnimatedValue value={errorRate} decimals={1} />%</FitText>
+          </strong>
+          <span className="metric-sub">{errorCount} err/fatal</span>
+        </div>
       </section>
+
+      <FilterBar
+        allRows={rawAnalytics.rows}
+        filteredCount={analytics.rows.length}
+        filter={filter}
+        onChange={setFilter}
+      />
 
       <section className="workspace">
         <WindowShell show={windows.input} onClose={() => toggleWindow("input")} className="window animate-fade-in-up stagger-1">
@@ -2131,54 +2405,109 @@ export default function Home() {
         )}
       </WindowShell>
 
+      {/* Logs Explorer */}
+      <WindowShell show={windows.explorer} onClose={() => toggleWindow("explorer")} className="explorer-section animate-fade-in-up window">
+        <div className="window-head">
+          <div>
+            <h2>Logs Explorer</h2>
+            <p>Stacked severity volume timeline and expandable event inspector synced with the global filter bar.</p>
+          </div>
+          {filter.timePreset === "custom" ? (
+            <button
+              type="button"
+              className="ghost-button"
+              onClick={() => setFilter((prev) => ({ ...prev, timePreset: "all", customTimeRange: null }))}
+            >
+              Clear zoom
+            </button>
+          ) : null}
+        </div>
+        <LogsExplorer
+          rows={analytics.rows}
+          onSelectTimeRange={(start, end) =>
+            setFilter((prev) => ({
+              ...prev,
+              timePreset: "custom",
+              customTimeRange: { start, end },
+            }))
+          }
+        />
+      </WindowShell>
+
       {/* Dynamic visualization grid */}
-      <section className="viz-grid">
-        <ChartCard title="Category histogram" subtitle={`Grouped by ${analytics.categoryKey}`} svgMarkup={histogramMarkup} downloadName="category-histogram">
-          <HistogramChart bars={analytics.histogram} />
-        </ChartCard>
-
-        {analytics.series.map((series) => (
-          <ChartCard key={series.key} title={series.key} subtitle="Timestamp-based line chart" svgMarkup={lineSvgMarkup(series)} downloadName={`${series.key}-trend`}>
-            <LineChart series={series} />
+      {analytics.rows.length === 0 ? (
+        <div className="empty-filter-banner">
+          No logs match your current filters. Adjust the search, severity, service, or time window above to restore charts.
+        </div>
+      ) : (
+        <section className="viz-grid">
+          <ChartCard title="Category histogram" subtitle={`Grouped by ${analytics.categoryKey} · click a bar to filter`} svgMarkup={histogramMarkup} downloadName="category-histogram">
+            <HistogramChart
+              bars={analytics.histogram}
+              activeLabel={filter.severities.length === 1 ? filter.severities[0] : undefined}
+              onSelectBar={(label) => {
+                if (analytics.categoryKey === "level" || analytics.categoryKey === "severity") {
+                  setFilter((prev) => ({
+                    ...prev,
+                    severities: prev.severities.includes(label)
+                      ? prev.severities.filter((s) => s !== label)
+                      : [label],
+                  }));
+                } else if (analytics.categoryKey === "service" || analytics.categoryKey === "entity") {
+                  setFilter((prev) => ({
+                    ...prev,
+                    entities: prev.entities.includes(label)
+                      ? prev.entities.filter((e) => e !== label)
+                      : [label],
+                  }));
+                }
+              }}
+            />
           </ChartCard>
-        ))}
 
-        {analytics.scatterSeries.map((scatter) => (
-          <ChartCard key={scatter.key} title={scatter.key} subtitle="Numeric scatter plot" svgMarkup={scatterSvgMarkup(scatter)} downloadName={`scatter-${scatter.key}`}>
-            <ScatterChart scatter={scatter} />
-          </ChartCard>
-        ))}
+          {analytics.series.map((series) => (
+            <ChartCard key={series.key} title={series.key} subtitle="Timestamp-based line chart · hover for crosshair" svgMarkup={lineSvgMarkup(series)} downloadName={`${series.key}-trend`}>
+              <LineChart series={series} />
+            </ChartCard>
+          ))}
 
-        {analytics.correlations.length > 0 && (
-          <ChartCard title="Correlation heatmap" subtitle="Pearson correlation between numeric fields" svgMarkup={heatmapSvgMarkup(analytics.correlations, "Correlation heatmap")} downloadName="correlation-heatmap">
-            <HeatmapChart cells={analytics.correlations} />
-          </ChartCard>
-        )}
+          {analytics.scatterSeries.map((scatter) => (
+            <ChartCard key={scatter.key} title={scatter.key} subtitle="Numeric scatter plot · hover points" svgMarkup={scatterSvgMarkup(scatter)} downloadName={`scatter-${scatter.key}`}>
+              <ScatterChart scatter={scatter} />
+            </ChartCard>
+          ))}
 
-        {donutCandidates.map((candidate) => (
-          <ChartCard key={candidate.key} title={candidate.key} subtitle="Categorical distribution" svgMarkup={donutSvgMarkup(candidate.bars, candidate.key, "Distribution")} downloadName={`donut-${candidate.key}`}>
-            <DonutChart bars={candidate.bars} samples={candidate.samples} />
-          </ChartCard>
-        ))}
+          {analytics.correlations.length > 0 && (
+            <ChartCard title="Correlation heatmap" subtitle="Pearson correlation between numeric fields" svgMarkup={heatmapSvgMarkup(analytics.correlations, "Correlation heatmap")} downloadName="correlation-heatmap">
+              <HeatmapChart cells={analytics.correlations} />
+            </ChartCard>
+          )}
 
-        {analytics.booleanHistograms.map((bh) => (
-          <ChartCard key={bh.key} title={bh.key} subtitle="Boolean distribution" svgMarkup={histogramSvgMarkup([{ label: "true", value: bh.trueCount }, { label: "false", value: bh.falseCount }], bh.key, "Boolean")} downloadName={`boolean-${bh.key}`}>
-            <BooleanChart data={bh} />
-          </ChartCard>
-        ))}
+          {donutCandidates.map((candidate) => (
+            <ChartCard key={candidate.key} title={candidate.key} subtitle="Categorical distribution" svgMarkup={donutSvgMarkup(candidate.bars, candidate.key, "Distribution")} downloadName={`donut-${candidate.key}`}>
+              <DonutChart bars={candidate.bars} samples={candidate.samples} />
+            </ChartCard>
+          ))}
 
-        {analytics.textLengthSeries.map((ts) => (
-          <ChartCard key={ts.key} title={ts.key} subtitle="Text length over time" svgMarkup={lineSvgMarkup(ts)} downloadName={`textlen-${ts.key}`}>
-            <LineChart series={ts} />
-          </ChartCard>
-        ))}
+          {analytics.booleanHistograms.map((bh) => (
+            <ChartCard key={bh.key} title={bh.key} subtitle="Boolean distribution" svgMarkup={histogramSvgMarkup([{ label: "true", value: bh.trueCount }, { label: "false", value: bh.falseCount }], bh.key, "Boolean")} downloadName={`boolean-${bh.key}`}>
+              <BooleanChart data={bh} />
+            </ChartCard>
+          ))}
 
-        {analytics.nullRatioBars.length > 0 && (
-          <ChartCard title="Null ratio" subtitle="Fields with missing values" svgMarkup={histogramSvgMarkup(analytics.nullRatioBars, "Null ratio", "% missing")} downloadName="null-ratio">
-            <HistogramChart bars={analytics.nullRatioBars} />
-          </ChartCard>
-        )}
-      </section>
+          {analytics.textLengthSeries.map((ts) => (
+            <ChartCard key={ts.key} title={ts.key} subtitle="Text length over time" svgMarkup={lineSvgMarkup(ts)} downloadName={`textlen-${ts.key}`}>
+              <LineChart series={ts} />
+            </ChartCard>
+          ))}
+
+          {analytics.nullRatioBars.length > 0 && (
+            <ChartCard title="Null ratio" subtitle="Fields with missing values" svgMarkup={histogramSvgMarkup(analytics.nullRatioBars, "Null ratio", "% missing")} downloadName="null-ratio">
+              <HistogramChart bars={analytics.nullRatioBars} />
+            </ChartCard>
+          )}
+        </section>
+      )}
 
       {analytics.fieldSchemas.length > 0 && (
         <WindowShell show={windows.schema} onClose={() => toggleWindow("schema")} className="stats-section animate-fade-in-up window">
@@ -2211,7 +2540,13 @@ export default function Home() {
         </WindowShell>
       )}
 
-      <Dock windows={windows} onToggle={toggleWindow} />
+      <Dock
+        windows={windows}
+        onToggle={toggleWindow}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        themeMounted={themeMounted}
+      />
     </main>
   );
 }

@@ -570,57 +570,37 @@ function formatOutput<T extends ParsedLogOutputMode>(
   return dataset as ParsedLogOutput<T>;
 }
 
-export function parseLogStream(payload: string): ParsedLogDataset;
-export function parseLogStream<T extends ParsedLogOutputMode>(
-  payload: string,
-  options: ParseLogStreamOptions<T>
-): ParsedLogOutput<T>;
-export function parseLogStream<T extends ParsedLogOutputMode = "dashboard">(
-  payload: string,
-  options?: ParseLogStreamOptions<T>
-): ParsedLogOutput<T> {
-  const lines = splitLogRecords(payload);
+export type LogFilterOptions = {
+  severities?: string[];
+  entities?: string[];
+  search?: string;
+  timeRange?: { start: number | null; end: number | null };
+};
 
-  const rows = lines.map((line, index) => {
-    const jsonFields = parseJsonLine(line);
-    const flattened = jsonFields ? flattenObject(jsonFields) : null;
-    const fields = flattened ?? parseKeyValues(line);
-    const format: ParsedLogRow["format"] = jsonFields ? "json" : Object.keys(fields).length > 0 ? "kv" : "text";
-    const normalizedFields: Record<string, unknown> = { ...fields };
-    normalizedFields.raw = line;
-    normalizedFields.line_index = index;
-    if (!Object.keys(fields).length) {
-      normalizedFields.message = line;
+export function filterLogRows(rows: ParsedLogRow[], filter: LogFilterOptions): ParsedLogRow[] {
+  const sevSet = filter.severities && filter.severities.length > 0 ? new Set(filter.severities) : null;
+  const entSet = filter.entities && filter.entities.length > 0 ? new Set(filter.entities) : null;
+  const query = filter.search?.trim().toLowerCase() ?? "";
+  const start = filter.timeRange?.start ?? null;
+  const end = filter.timeRange?.end ?? null;
+
+  return rows.filter((row) => {
+    if (sevSet && !sevSet.has(row.severity)) return false;
+    if (entSet && !entSet.has(row.entity)) return false;
+    if (start !== null && row.timestamp < start) return false;
+    if (end !== null && row.timestamp > end) return false;
+    if (query) {
+      const hay = `${row.raw} ${row.message} ${row.entity} ${row.severity}`.toLowerCase();
+      if (!hay.includes(query)) return false;
     }
-
-    const timestamp = extractTimestamp(normalizedFields, index);
-    const message = extractMessage(line, normalizedFields);
-    const severity = extractSeverity(normalizedFields, format === "text" ? "TEXT" : "INFO");
-    const entity = extractEntity(normalizedFields) || (format === "text" ? "unstructured" : "unknown");
-    const numeric = Object.entries(normalizedFields).reduce<Record<string, number>>((acc, [key, value]) => {
-      if (typeof value === "number" && Number.isFinite(value)) acc[key] = value;
-      return acc;
-    }, {});
-
-    return {
-      raw: line,
-      format,
-      fields: normalizedFields,
-      numeric,
-      timestamp: timestamp.timestamp,
-      timestampLabel: timestamp.label,
-      severity,
-      entity,
-      message,
-      shapeKey: rowShape(normalizedFields) || format,
-    };
+    return true;
   });
+}
 
-  /* ------------------------------------------------------------------ */
-  /* Data Cleansing & Type Anchoring (see log-cleanser.ts)              */
-  /* ------------------------------------------------------------------ */
-  const { rows: cleansedRows, report: cleansingReport } = cleanseLogRows(rows);
-
+function buildDatasetFromRows(
+  cleansedRows: ParsedLogRow[],
+  cleansingReport: CleansingReport
+): ParsedLogDataset {
   const fieldCounts = new Map<string, number>();
   const shapeCounts = new Map<string, number>();
   const formatCounts = new Map<string, number>();
@@ -822,7 +802,7 @@ export function parseLogStream<T extends ParsedLogOutputMode = "dashboard">(
     categoryKey = "format";
   }
 
-  const dataset: ParsedLogDataset = {
+  return {
     rows: cleansedRows,
     histogram,
     fieldCoverage,
@@ -842,5 +822,70 @@ export function parseLogStream<T extends ParsedLogOutputMode = "dashboard">(
     timestampKey: cleansedRows.some((row) => row.timestampLabel.startsWith("row ")) ? "row index" : "timestamp",
     cleansingReport,
   };
+}
+
+export function rebuildDataset(dataset: ParsedLogDataset, filter: LogFilterOptions): ParsedLogDataset {
+  const hasFilter =
+    (filter.severities && filter.severities.length > 0) ||
+    (filter.entities && filter.entities.length > 0) ||
+    Boolean(filter.search?.trim()) ||
+    filter.timeRange?.start != null ||
+    filter.timeRange?.end != null;
+  if (!hasFilter) return dataset;
+  const filteredRows = filterLogRows(dataset.rows, filter);
+  return buildDatasetFromRows(filteredRows, dataset.cleansingReport);
+}
+
+export function parseLogStream(payload: string): ParsedLogDataset;
+export function parseLogStream<T extends ParsedLogOutputMode>(
+  payload: string,
+  options: ParseLogStreamOptions<T>
+): ParsedLogOutput<T>;
+export function parseLogStream<T extends ParsedLogOutputMode = "dashboard">(
+  payload: string,
+  options?: ParseLogStreamOptions<T>
+): ParsedLogOutput<T> {
+  const lines = splitLogRecords(payload);
+
+  const rows = lines.map((line, index) => {
+    const jsonFields = parseJsonLine(line);
+    const flattened = jsonFields ? flattenObject(jsonFields) : null;
+    const fields = flattened ?? parseKeyValues(line);
+    const format: ParsedLogRow["format"] = jsonFields ? "json" : Object.keys(fields).length > 0 ? "kv" : "text";
+    const normalizedFields: Record<string, unknown> = { ...fields };
+    normalizedFields.raw = line;
+    normalizedFields.line_index = index;
+    if (!Object.keys(fields).length) {
+      normalizedFields.message = line;
+    }
+
+    const timestamp = extractTimestamp(normalizedFields, index);
+    const message = extractMessage(line, normalizedFields);
+    const severity = extractSeverity(normalizedFields, format === "text" ? "TEXT" : "INFO");
+    const entity = extractEntity(normalizedFields) || (format === "text" ? "unstructured" : "unknown");
+    const numeric = Object.entries(normalizedFields).reduce<Record<string, number>>((acc, [key, value]) => {
+      if (typeof value === "number" && Number.isFinite(value)) acc[key] = value;
+      return acc;
+    }, {});
+
+    return {
+      raw: line,
+      format,
+      fields: normalizedFields,
+      numeric,
+      timestamp: timestamp.timestamp,
+      timestampLabel: timestamp.label,
+      severity,
+      entity,
+      message,
+      shapeKey: rowShape(normalizedFields) || format,
+    };
+  });
+
+  /* ------------------------------------------------------------------ */
+  /* Data Cleansing & Type Anchoring (see log-cleanser.ts)              */
+  /* ------------------------------------------------------------------ */
+  const { rows: cleansedRows, report: cleansingReport } = cleanseLogRows(rows);
+  const dataset = buildDatasetFromRows(cleansedRows, cleansingReport);
   return formatOutput(dataset, options);
 }
