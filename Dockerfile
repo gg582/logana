@@ -26,9 +26,14 @@ RUN apt-get update \
 
 COPY . .
 
-RUN make -C lib/libttak clean
-RUN [ ! -d .deps/cwist ] || make -C .deps/cwist clean
-RUN make
+ARG SKIP_CWIST_REBUILD=0
+RUN if [ "$SKIP_CWIST_REBUILD" = "1" ] && [ -x bin/logana-engine ]; then \
+      echo "Reusing prebuilt bin/logana-engine and .deps/cwist"; \
+    else \
+      make -C lib/libttak clean && \
+      ([ ! -d .deps/cwist ] || make -C .deps/cwist clean) && \
+      make; \
+    fi
 
 WORKDIR /app/web
 RUN npm install

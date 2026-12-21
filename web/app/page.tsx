@@ -1348,12 +1348,12 @@ function InteractiveClusterChart({
 
   return (
     <article className="viz-card viz-card-cluster">
-      <div className="viz-head" style={{ padding: "20px 24px 0" }}>
+      <div className="viz-head" style={{ padding: "16px 16px 0" }}>
         <div>
           <h3>Clustered Stream Preview</h3>
           <p>{algorithm ? `${algorithm} · ` : ""}{points.length} points · {clusterLabels.length} clusters</p>
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <button
             className={`ghost-button ${activeTab === "interactive" ? "is-selected" : ""}`}
             onClick={() => setActiveTab("interactive")}
@@ -1373,7 +1373,7 @@ function InteractiveClusterChart({
 
       {activeTab === "interactive" ? (
         <>
-          <div style={{ display: "flex", gap: 8, padding: "12px 24px", flexWrap: "wrap", alignItems: "center" }}>
+          <div style={{ display: "flex", gap: 8, padding: "10px 16px", flexWrap: "wrap", alignItems: "center" }}>
             <button
               className={`ghost-button ${filter === null ? "is-selected" : ""}`}
               onClick={() => setFilter(null)}
@@ -1774,7 +1774,7 @@ function StatsGrid({ schemas }: { schemas: FieldSchema[] }) {
                 <strong><FitText minFontSize={12}>{((s.nullCount / Math.max(total, 1)) * 100).toFixed(1)}%</FitText></strong>
               </div>
               {s.sampleValues && s.sampleValues.length > 0 && (
-                <div className="stats-metric" style={{ gridColumn: "span 2", display: "flex", flexDirection: "column", gap: "4px", width: "100%", overflow: "hidden" }}>
+                <div className="stats-metric" style={{ display: "flex", flexDirection: "column", gap: "4px", width: "100%", overflow: "hidden" }}>
                   <span>samples</span>
                   {hasLongSample ? (
                     <table style={{ width: "100%", borderCollapse: "collapse", marginTop: "4px", fontSize: "11px", tableLayout: "fixed" }}>
@@ -2532,7 +2532,7 @@ export default function Home() {
             <h2>Analysis output</h2>
             <p>The backend engine render stays intact. Export the rendered preview as PNG.</p>
           </div>
-          <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
+          <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
             {result?.jobId ? (
               <a className="ghost-button" href={`/api/jobs/${result.jobId}/report`} target="_blank" rel="noreferrer">
                 Open report
