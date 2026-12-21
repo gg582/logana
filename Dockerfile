@@ -9,6 +9,7 @@ RUN apt-get update \
        git \
        libssl-dev \
        libcurl4-openssl-dev \
+       libexpat1-dev \
        libnghttp2-dev \
        libsqlite3-dev \
        make \
@@ -34,8 +35,8 @@ RUN mv /usr/bin/g++ /usr/bin/g++.real && \
     chmod +x /usr/bin/g++
 
 RUN make -C lib/libttak clean
-RUN make -C .deps/cwist clean
-RUN make CWIST_SYSTEM_SQLITE=1
+RUN [ ! -d .deps/cwist ] || make -C .deps/cwist clean
+RUN make
 
 WORKDIR /app/web
 RUN npm install
@@ -48,6 +49,7 @@ WORKDIR /app
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
        libcurl4t64 \
+       libexpat1 \
        libnghttp2-14 \
        libasan8 \
        nodejs \

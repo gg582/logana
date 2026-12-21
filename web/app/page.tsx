@@ -1,6 +1,6 @@
 "use client";
 
-import { Children, isValidElement, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { Children, isValidElement, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   parseLogStream,
   rebuildDataset,
@@ -19,7 +19,7 @@ import {
   type GlobalFilterState,
 } from "../components/FilterBar";
 import { LogsExplorer } from "../components/LogsExplorer";
-import { LiveStreamPanel } from "../components/LiveStreamPanel";
+import { LiveStreamPanel, type RecentEvent } from "../components/LiveStreamPanel";
 
 const SAMPLE = `{"timestamp":"2026-05-31T18:00:01.000Z","level":"INFO","service":"auth-api","latency_ms":20.0,"http_status":200,"active_users":1400,"cpu_util":40.0,"mem_rss_mb":512.0}
 {"timestamp":"2026-05-31T18:00:02.000Z","level":"INFO","service":"payment-v2","latency_ms":110.3,"http_status":200,"active_users":451,"cpu_util":30.1,"mem_rss_mb":1024.0}
@@ -1823,6 +1823,15 @@ function StatsGrid({ schemas }: { schemas: FieldSchema[] }) {
 
 export default function Home() {
   const [payload, setPayload] = useState(SAMPLE);
+  const [liveAsSource, setLiveAsSource] = useState(false);
+  const [livePayload, setLivePayload] = useState("");
+  const [liveBufferedCount, setLiveBufferedCount] = useState(0);
+  const liveBufferRef = useRef<string[]>([]);
+  const liveDirtyRef = useRef(false);
+  const liveVersionRef = useRef(0);
+  const lastAnalyzedLiveVersionRef = useRef(0);
+  const analysisInFlightRef = useRef(false);
+  const MAX_LIVE_SOURCE_ROWS = 240;
   const [algorithm, setAlgorithm] = useState("auto");
   const [dbscanEps, setDbscanEps] = useState("auto");
   const [dbscanMinSamples, setDbscanMinSamples] = useState(3);
@@ -1854,7 +1863,46 @@ export default function Home() {
     setWindows((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const rawAnalytics: ParsedLogDataset = useMemo(() => parseLogStream(payload), [payload]);
+  const handleLiveEvents = useCallback((events: RecentEvent[]) => {
+    if (events.length === 0) return;
+    const buf = liveBufferRef.current;
+    for (const ev of events) {
+      const record: Record<string, unknown> = {
+        timestamp: new Date(ev.ts || Date.now()).toISOString(),
+        level: (ev.level || "INFO").toUpperCase(),
+        service: ev.service || "live-stream",
+        transport: ev.transport || "ws",
+        format: ev.format || "json",
+      };
+      if (ev.metrics) {
+        for (const [k, v] of Object.entries(ev.metrics)) {
+          if (Number.isFinite(v)) record[k] = v;
+        }
+      }
+      if (ev.message) {
+        record.message = ev.message;
+      }
+      buf.push(JSON.stringify(record));
+    }
+    if (buf.length > MAX_LIVE_SOURCE_ROWS) {
+      buf.splice(0, buf.length - MAX_LIVE_SOURCE_ROWS);
+    }
+    liveDirtyRef.current = true;
+    liveVersionRef.current += 1;
+  }, []);
+
+  const clearLiveBuffer = useCallback(() => {
+    liveBufferRef.current = [];
+    liveDirtyRef.current = false;
+    liveVersionRef.current += 1;
+    lastAnalyzedLiveVersionRef.current = liveVersionRef.current;
+    setLivePayload("");
+    setLiveBufferedCount(0);
+  }, []);
+
+  const activePayload = liveAsSource ? livePayload : payload;
+
+  const rawAnalytics: ParsedLogDataset = useMemo(() => parseLogStream(activePayload), [activePayload]);
 
   const analytics: ParsedLogDataset = useMemo(() => {
     const timeRange = resolveTimeRange(rawAnalytics.rows, filter.timePreset, filter.customTimeRange);
@@ -1993,85 +2041,146 @@ export default function Home() {
     }
   }
 
-  async function submit(overridePayload?: string) {
-    const activePayload = overridePayload ?? payload;
-    setStatus("submitting");
-    setResult(null);
+  async function submit(overridePayload?: string, opts?: { silent?: boolean }) {
+    const active = overridePayload ?? activePayload;
+    if (!active.trim()) {
+      if (!opts?.silent) setStatus("idle");
+      return;
+    }
+    if (opts?.silent && analysisInFlightRef.current) return;
+    analysisInFlightRef.current = true;
 
-    if (algorithm === "auto") {
-      setStatus("auto: submitting all algorithms");
-      const ingestResults = await Promise.all(
-        ALL_ALGORITHMS.map(async (algo) => {
-          const res = await fetchIngest(activePayload, algo);
-          return { algo, jobId: res.jobId as string | undefined, error: res.error as string | undefined };
-        })
-      );
+    if (!opts?.silent) {
+      setStatus("submitting");
+      setResult(null);
+    }
 
-      const validJobs = ingestResults.filter((j): j is typeof j & { jobId: string } => !!j.jobId);
-      if (validJobs.length === 0) {
-        const firstError = ingestResults.find((j) => j.error)?.error;
-        setStatus(firstError ?? "submit failed");
+    try {
+      if (algorithm === "auto") {
+        if (!opts?.silent) setStatus("auto: submitting all algorithms");
+        const ingestResults = await Promise.all(
+          ALL_ALGORITHMS.map(async (algo) => {
+            const res = await fetchIngest(active, algo);
+            return { algo, jobId: res.jobId as string | undefined, error: res.error as string | undefined };
+          })
+        );
+
+        const validJobs = ingestResults.filter((j): j is typeof j & { jobId: string } => !!j.jobId);
+        if (validJobs.length === 0) {
+          const firstError = ingestResults.find((j) => j.error)?.error;
+          if (!opts?.silent) setStatus(firstError ?? "submit failed");
+          return;
+        }
+
+        if (!opts?.silent) setStatus(`auto: waiting for ${validJobs.length} jobs…`);
+
+        const finished = await Promise.all(
+          validJobs.map(({ algo, jobId }) =>
+            new Promise<{ algo: string; result: Result }>((resolve) => {
+              const stream = new EventSource(`/api/jobs/${jobId}/stream`);
+              stream.onmessage = async (event) => {
+                const data = JSON.parse(event.data) as Result;
+                if (data.status === "ready" || data.status === "failed") {
+                  stream.close();
+                  const resolved = await fetch(`/api/jobs/${jobId}`).then((r) => r.json());
+                  resolve({ algo, result: { ...resolved, algorithm: algo } });
+                }
+              };
+              stream.onerror = () => {
+                stream.close();
+                resolve({ algo, result: { jobId, status: "failed", algorithm: algo } as Result });
+              };
+            })
+          )
+        );
+
+        const scored = finished
+          .filter((f) => f.result.status === "ready")
+          .map((f) => ({ ...f, score: scoreResult(f.result) }))
+          .sort((a, b) => b.score - a.score);
+
+        if (scored.length > 0) {
+          setResult(scored[0].result);
+          setStatus(`ready · auto winner: ${scored[0].algo}${opts?.silent ? " (live)" : ""}`);
+        } else if (!opts?.silent) {
+          setStatus("auto: all algorithms failed");
+        }
         return;
       }
 
-      setStatus(`auto: waiting for ${validJobs.length} jobs…`);
-
-      const finished = await Promise.all(
-        validJobs.map(({ algo, jobId }) =>
-          new Promise<{ algo: string; result: Result }>((resolve) => {
-            const stream = new EventSource(`/api/jobs/${jobId}/stream`);
-            stream.onmessage = async (event) => {
-              const data = JSON.parse(event.data) as Result;
-              if (data.status === "ready" || data.status === "failed") {
-                stream.close();
-                const resolved = await fetch(`/api/jobs/${jobId}`).then((r) => r.json());
-                resolve({ algo, result: { ...resolved, algorithm: algo } });
-              }
-            };
-            stream.onerror = () => {
-              stream.close();
-              resolve({ algo, result: { jobId, status: "failed", algorithm: algo } as Result });
-            };
-          })
-        )
-      );
-
-      const scored = finished
-        .filter((f) => f.result.status === "ready")
-        .map((f) => ({ ...f, score: scoreResult(f.result) }))
-        .sort((a, b) => b.score - a.score);
-
-      if (scored.length > 0) {
-        setResult(scored[0].result);
-        setStatus(`ready · auto winner: ${scored[0].algo}`);
-      } else {
-        setStatus("auto: all algorithms failed");
+      const ingest = await fetchIngest(active, algorithm);
+      if (!ingest.jobId) {
+        if (!opts?.silent) setStatus(ingest.error ?? "submit failed");
+        return;
       }
-      return;
+      if (!opts?.silent) setStatus(`job ${ingest.jobId} queued`);
+      await new Promise<void>((resolve) => {
+        const stream = new EventSource(`/api/jobs/${ingest.jobId}/stream`);
+        stream.onmessage = async (event) => {
+          const data = JSON.parse(event.data) as Result;
+          if (!opts?.silent) setStatus(data.status);
+          if (data.status === "ready" || data.status === "failed") {
+            stream.close();
+            const resolved = await fetch(`/api/jobs/${ingest.jobId}`).then((r) => r.json());
+            setResult(resolved);
+            setStatus(opts?.silent ? `${resolved.status} (live)` : resolved.status);
+            resolve();
+          }
+        };
+        stream.onerror = () => {
+          stream.close();
+          if (!opts?.silent) setStatus("stream disconnected");
+          resolve();
+        };
+      });
+    } finally {
+      analysisInFlightRef.current = false;
     }
-
-    const ingest = await fetchIngest(activePayload, algorithm);
-    if (!ingest.jobId) {
-      setStatus(ingest.error ?? "submit failed");
-      return;
-    }
-    setStatus(`job ${ingest.jobId} queued`);
-    const stream = new EventSource(`/api/jobs/${ingest.jobId}/stream`);
-    stream.onmessage = async (event) => {
-      const data = JSON.parse(event.data) as Result;
-      setStatus(data.status);
-      if (data.status === "ready" || data.status === "failed") {
-        stream.close();
-        const resolved = await fetch(`/api/jobs/${ingest.jobId}`).then((r) => r.json());
-        setResult(resolved);
-        setStatus(resolved.status);
-      }
-    };
-    stream.onerror = () => {
-      stream.close();
-      setStatus("stream disconnected");
-    };
   }
+
+  /* Flush live stream buffer into dashboard analytics at 2Hz when liveAsSource is active */
+  useEffect(() => {
+    if (!liveAsSource) return;
+
+    const flush = () => {
+      if (!liveDirtyRef.current && livePayload === "" && liveBufferRef.current.length === 0) return;
+      liveDirtyRef.current = false;
+      setLivePayload(liveBufferRef.current.join("\n"));
+      setLiveBufferedCount(liveBufferRef.current.length);
+    };
+
+    /* Immediately sync existing buffer on toggle-on */
+    setLivePayload(liveBufferRef.current.join("\n"));
+    setLiveBufferedCount(liveBufferRef.current.length);
+    liveDirtyRef.current = false;
+
+    const uiTimer = setInterval(() => {
+      if (liveDirtyRef.current) flush();
+    }, 500);
+
+    const analysisTimer = setInterval(() => {
+      if (
+        !analysisInFlightRef.current &&
+        liveBufferRef.current.length >= 3 &&
+        liveVersionRef.current !== lastAnalyzedLiveVersionRef.current
+      ) {
+        lastAnalyzedLiveVersionRef.current = liveVersionRef.current;
+        void submit(liveBufferRef.current.join("\n"), { silent: true });
+      }
+    }, 3500);
+
+    /* Kick off an initial analysis if buffer already has rows */
+    if (liveBufferRef.current.length >= 3 && !analysisInFlightRef.current) {
+      lastAnalyzedLiveVersionRef.current = liveVersionRef.current;
+      void submit(liveBufferRef.current.join("\n"), { silent: true });
+    }
+
+    return () => {
+      clearInterval(uiTimer);
+      clearInterval(analysisTimer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveAsSource, algorithm]);
 
   const histogramMarkup = histogramSvgMarkup(analytics.histogram, "Category histogram", `Grouped by ${analytics.categoryKey}`);
   const engineSvgMarkup = result?.svg ? result.svg : null;
@@ -2163,13 +2272,30 @@ export default function Home() {
             <div className="window-head">
               <div>
                 <h2>Input stream</h2>
-                <p>Paste newline-delimited JSON with nested objects, key-values, or plain text.</p>
+                <p>
+                  {liveAsSource
+                    ? `Mirrored live from Stream Hub (sliding window of up to ${MAX_LIVE_SOURCE_ROWS} events). All lower panels update over time.`
+                    : "Paste newline-delimited JSON with nested objects, key-values, or plain text."}
+                </p>
               </div>
+              {liveAsSource && (
+                <button
+                  type="button"
+                  className="ghost-button"
+                  onClick={() => setLiveAsSource(false)}
+                >
+                  Switch to manual
+                </button>
+              )}
             </div>
             <textarea
               className={`textarea ${isDragging ? "is-dragging" : ""}`}
-              value={payload}
-              onChange={(e) => setPayload(e.target.value)}
+              value={activePayload}
+              readOnly={liveAsSource}
+              placeholder={liveAsSource ? "Waiting for live stream events from Stream Hub…" : undefined}
+              onChange={(e) => {
+                if (!liveAsSource) setPayload(e.target.value);
+              }}
               onDragOver={(e) => {
                 e.preventDefault();
                 setIsDragging(true);
@@ -2184,6 +2310,7 @@ export default function Home() {
                 reader.onload = (event) => {
                   const text = event.target?.result as string;
                   if (text) {
+                    setLiveAsSource(false);
                     setPayload(text);
                     submit(text);
                   }
@@ -2390,7 +2517,13 @@ export default function Home() {
             </p>
           </div>
         </div>
-        <LiveStreamPanel />
+        <LiveStreamPanel
+          useAsSource={liveAsSource}
+          onToggleUseAsSource={setLiveAsSource}
+          liveBufferedCount={liveBufferedCount}
+          onClearLiveBuffer={clearLiveBuffer}
+          onLiveEvents={handleLiveEvents}
+        />
       </WindowShell>
 
       <WindowShell show={windows.analysis} onClose={() => toggleWindow("analysis")} className="result-stage animate-fade-in-up window">
@@ -2455,7 +2588,9 @@ export default function Home() {
       {/* Dynamic visualization grid */}
       {analytics.rows.length === 0 ? (
         <div className="empty-filter-banner">
-          No logs match your current filters. Adjust the search, severity, service, or time window above to restore charts.
+          {liveAsSource && rawAnalytics.rows.length === 0
+            ? "Live Stream Source is active — waiting for incoming stream events (connect an external source or open Burst Tester above)."
+            : "No logs match your current filters. Adjust the search, severity, service, or time window above to restore charts."}
         </div>
       ) : (
         <section className="viz-grid">

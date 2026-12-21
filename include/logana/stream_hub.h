@@ -41,12 +41,15 @@ typedef struct {
 } logana_hub_series_t;
 
 typedef struct {
+    uint64_t seq;
     uint64_t ts_ms;
     logana_transport_t transport;
     logana_stream_format_t format;
     char level[16];
     char service[64];
     char message[LOGANA_STREAM_MAX_STR_LEN];
+    logana_stream_metric_t metrics[LOGANA_STREAM_MAX_FIELDS];
+    size_t metric_count;
 } logana_hub_recent_t;
 
 typedef struct logana_stream_ws_client {
@@ -93,6 +96,7 @@ typedef struct logana_stream_hub {
     logana_hub_recent_t recent[LOGANA_HUB_RECENT_EVENTS];
     size_t recent_head;
     size_t recent_count;
+    uint64_t event_seq;
     uint64_t window_events;
 
     /* Connected WebSocket clients */

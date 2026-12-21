@@ -20,13 +20,23 @@ type StreamStats = {
   tickMs: number;
 };
 
-type RecentEvent = {
+export type RecentEvent = {
+  seq?: number;
   ts: number;
   transport: string;
   format: string;
   level: string;
   service: string;
   message: string;
+  metrics?: Record<string, number>;
+};
+
+export type LiveStreamPanelProps = {
+  useAsSource?: boolean;
+  onToggleUseAsSource?: (next: boolean) => void;
+  liveBufferedCount?: number;
+  onClearLiveBuffer?: () => void;
+  onLiveEvents?: (events: RecentEvent[]) => void;
 };
 
 type TickMessage = {
@@ -99,7 +109,13 @@ function drawCatmullRom(ctx: CanvasRenderingContext2D, pts: Array<{ x: number; y
   }
 }
 
-export function LiveStreamPanel() {
+export function LiveStreamPanel({
+  useAsSource = false,
+  onToggleUseAsSource,
+  liveBufferedCount = 0,
+  onClearLiveBuffer,
+  onLiveEvents,
+}: LiveStreamPanelProps = {}) {
   const [connState, setConnState] = useState<"connecting" | "live" | "reconnecting" | "paused">("connecting");
   const [smoothMode, setSmoothMode] = useState(true);
   const [stats, setStats] = useState<StreamStats>(EMPTY_STATS);
@@ -122,6 +138,12 @@ export function LiveStreamPanel() {
   const hiddenRef = useRef(hiddenKeys);
   const pausedRef = useRef(false);
   const lastFrameRef = useRef<number>(0);
+  const lastEventSeqRef = useRef<number>(0);
+  const onLiveEventsRef = useRef(onLiveEvents);
+
+  useEffect(() => {
+    onLiveEventsRef.current = onLiveEvents;
+  }, [onLiveEvents]);
 
   useEffect(() => {
     smoothRef.current = smoothMode;
@@ -256,6 +278,44 @@ export function LiveStreamPanel() {
           if (msg.stats) setStats(msg.stats);
           if (Array.isArray(msg.recent) && msg.recent.length > 0) {
             setRecent(msg.recent.slice(0, 6));
+
+            if (onLiveEventsRef.current) {
+              const withSeq = msg.recent.filter((ev) => typeof ev.seq === "number");
+              if (withSeq.length > 0) {
+                const maxSeq = Math.max(...withSeq.map((ev) => ev.seq as number));
+                if (maxSeq < lastEventSeqRef.current) {
+                  /* Engine restarted and sequence counter reset */
+                  lastEventSeqRef.current = 0;
+                }
+                const fresh = withSeq
+                  .filter((ev) => (ev.seq as number) > lastEventSeqRef.current)
+                  .sort((a, b) => (a.seq as number) - (b.seq as number));
+                if (fresh.length > 0) {
+                  lastEventSeqRef.current = maxSeq;
+                  onLiveEventsRef.current(fresh);
+                }
+              } else if (msg.windowEvents > 0) {
+                onLiveEventsRef.current([msg.recent[0]]);
+              }
+            }
+          } else if (onLiveEventsRef.current && msg.windowEvents > 0 && msg.series) {
+            const metrics: Record<string, number> = {};
+            for (const [k, v] of Object.entries(msg.series)) {
+              if (v && Number.isFinite(v.value)) metrics[k] = v.value;
+            }
+            if (Object.keys(metrics).length > 0) {
+              onLiveEventsRef.current([
+                {
+                  ts: msg.ts || Date.now(),
+                  transport: "ws",
+                  format: "json",
+                  level: "INFO",
+                  service: "live-stream",
+                  message: "",
+                  metrics,
+                },
+              ]);
+            }
           }
 
           const entries = Object.entries(msg.series ?? {});
@@ -597,6 +657,31 @@ export function LiveStreamPanel() {
         <button type="button" className="ghost-button" onClick={togglePause}>
           {connState === "paused" ? "Resume" : "Pause"}
         </button>
+
+        {onToggleUseAsSource && (
+          <button
+            type="button"
+            className={`filter-chip ${useAsSource ? "is-active" : ""}`}
+            onClick={() => onToggleUseAsSource(!useAsSource)}
+            title="Mirror incoming live stream events into the dashboard source so all lower charts, Explorer, schema, and clustering update over time"
+          >
+            <span
+              className="live-pill-dot"
+              aria-hidden="true"
+              style={{
+                background: useAsSource ? "var(--sev-ok, #34d399)" : "currentColor",
+                opacity: useAsSource ? 1 : 0.45,
+              }}
+            />
+            {useAsSource ? `Source Sync: ON (${liveBufferedCount})` : "Use Stream as Source"}
+          </button>
+        )}
+
+        {useAsSource && liveBufferedCount > 0 && onClearLiveBuffer && (
+          <button type="button" className="ghost-button" onClick={onClearLiveBuffer}>
+            Clear buffer
+          </button>
+        )}
 
         <button
           type="button"

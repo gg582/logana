@@ -10,9 +10,11 @@ CWIST_ROOT ?= .deps/cwist
 CWIST_LIB  := $(CWIST_ROOT)/libcwist.a
 CWIST_CJSON := $(CWIST_ROOT)/lib/cjson/libcjson.a
 CWIST_URIPARSER := $(CWIST_ROOT)/lib/uriparser/build/liburiparser.a
+CWIST_BORINGSSL_SSL := $(CWIST_ROOT)/lib/boringssl/build/libssl.a
+CWIST_BORINGSSL_CRYPTO := $(CWIST_ROOT)/lib/boringssl/build/libcrypto.a
 CWIST_STAMP := $(CWIST_ROOT)/.logana-cwist-$(CWIST_REF)-ready
 CWIST_SYSTEM_SQLITE ?= 0
-CWIST_MAKE_ARGS ?= $(if $(filter 1,$(CWIST_SYSTEM_SQLITE)),CWIST_DB=0,)
+CWIST_MAKE_ARGS ?= $(if $(filter 1,$(CWIST_SYSTEM_SQLITE)),CWIST_DB=0,CWIST_DB=1 CWIST_SQLITE_FTS5=1) CWIST_HTTP3=0 CWIST_NATS=0 CWIST_PG=0 CWIST_MYSQL=0
 CWIST_SQLITE_STAMP := $(CWIST_ROOT)/.logana-cwist-sqlite-ready
 
 SRCDIRS  := . src src/core src/analysis src/analysis/pipeline src/analysis/strategy src/analysis/metrics src/render src/server src/storage src/utils
@@ -23,7 +25,7 @@ LINK_LIBS := $(shell pkg-config --libs cwist) -lexpat
 else
 INCDIRS  := . include lib/libttak/include $(CWIST_ROOT)/include $(CWIST_ROOT)/lib
 LIB_DEPS := libttak cwist
-LINK_LIBS := $(CWIST_LIB) $(LIBTTAK) $(CWIST_CJSON) $(CWIST_URIPARSER)
+LINK_LIBS := $(CWIST_LIB) $(LIBTTAK) $(CWIST_CJSON) $(CWIST_URIPARSER) $(CWIST_BORINGSSL_SSL) $(CWIST_BORINGSSL_CRYPTO)
 endif
 
 CFLAGS   ?= -O3 -std=c17 -Wall -Wextra -Wshadow -pthread -D_GNU_SOURCE -D_REENTRANT -fno-strict-aliasing
@@ -71,6 +73,10 @@ cwist: prepare-cwist
 $(TARGET): $(LIB_DEPS) dirs $(OBJ)
 	@mkdir -p $(dir $@)
 	$(CC) $(OBJ) $(LINK_LIBS) -o $@ $(LDFLAGS)
+
+ifneq ($(USE_SYSTEM_CWIST),1)
+$(OBJ): | $(CWIST_STAMP)
+endif
 
 obj/%.o: %.c
 	@mkdir -p $(dir $@)

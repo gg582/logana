@@ -131,12 +131,18 @@ static void hub_update_state(logana_stream_hub_t *hub, logana_transport_t transp
     }
 
     logana_hub_recent_t *r = &hub->recent[hub->recent_head];
+    r->seq = ++hub->event_seq;
     r->ts_ms = ev->timestamp_ms;
     r->transport = transport;
     r->format = ev->format;
     snprintf(r->level, sizeof(r->level), "%s", ev->level);
     snprintf(r->service, sizeof(r->service), "%s", ev->service);
     snprintf(r->message, sizeof(r->message), "%s", ev->message);
+    size_t mc = ev->metric_count < LOGANA_STREAM_MAX_FIELDS ? ev->metric_count : LOGANA_STREAM_MAX_FIELDS;
+    r->metric_count = mc;
+    if (mc > 0) {
+        memcpy(r->metrics, ev->metrics, mc * sizeof(logana_stream_metric_t));
+    }
     hub->recent_head = (hub->recent_head + 1) % LOGANA_HUB_RECENT_EVENTS;
     if (hub->recent_count < LOGANA_HUB_RECENT_EVENTS) hub->recent_count++;
 
@@ -239,17 +245,23 @@ char *logana_stream_hub_snapshot_json(logana_stream_hub_t *hub, bool reset_windo
         }
     }
 
-    size_t emit = hub->recent_count < 8 ? hub->recent_count : 8;
+    size_t emit = hub->recent_count < 16 ? hub->recent_count : 16;
     for (size_t i = 0; i < emit; ++i) {
         size_t pos = (hub->recent_head + LOGANA_HUB_RECENT_EVENTS - 1 - i) % LOGANA_HUB_RECENT_EVENTS;
         const logana_hub_recent_t *r = &hub->recent[pos];
         cJSON *item = cJSON_CreateObject();
+        cJSON_AddNumberToObject(item, "seq", (double)r->seq);
         cJSON_AddNumberToObject(item, "ts", (double)r->ts_ms);
         cJSON_AddStringToObject(item, "transport", transport_name(r->transport));
         cJSON_AddStringToObject(item, "format", logana_stream_format_name(r->format));
         cJSON_AddStringToObject(item, "level", r->level);
         cJSON_AddStringToObject(item, "service", r->service);
         cJSON_AddStringToObject(item, "message", r->message);
+        cJSON *metrics_obj = cJSON_CreateObject();
+        for (size_t m = 0; m < r->metric_count; ++m) {
+            cJSON_AddNumberToObject(metrics_obj, r->metrics[m].key, r->metrics[m].value);
+        }
+        cJSON_AddItemToObject(item, "metrics", metrics_obj);
         cJSON_AddItemToArray(recent_arr, item);
     }
     pthread_mutex_unlock(&hub->state_lock);
