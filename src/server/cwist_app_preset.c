@@ -91,20 +91,18 @@ cwist_app *cwist_app_auto_create(cwist_app_compat_preset_t preset)
     case CWIST_HTTP3_COMPAT_AUTO:
         app->use_ssl    = false;
         app->use_http2  = true;
+        app->use_http3  = true;
         if (st) st->http3_enabled = true;
-        /* Fallback chain: HTTP/3 -> HTTP/2 -> HTTP/1.1
-         * HTTP/3 path is prepared; cwist currently handles up to HTTP/2. */
         break;
 
     case CWIST_HTTPS3_COMPAT_AUTO:
         app->use_ssl    = true;
         app->use_http2  = true;
+        app->use_https3 = true;
         if (st) {
             st->http3_enabled = true;
             st->quic_enabled  = true;
         }
-        /* Fallback chain: HTTP/3+QUIC -> HTTP/3 w/o WebTransport
-         * -> HTTP/2+TLS 1.3 -> HTTP/1.1 legacy */
         break;
     }
 
@@ -181,12 +179,6 @@ int cwist_app_run(cwist_app *app)
     if (!app) {
         fprintf(stderr, "[cwist_app_preset] Cannot run NULL app\n");
         return -1;
-    }
-
-    cwist_app_preset_state *st = preset_state_find(app);
-    if (st && st->http3_enabled) {
-        /* TODO: bootstrap HTTP/3 or QUIC transport before listening
-         * when cwist adds h3/quic support. */
     }
 
     return cwist_app_listen(app, app->port);

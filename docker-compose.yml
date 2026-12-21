@@ -5,6 +5,7 @@ services:
     ports:
       - "23345:23345"
       - "24445:24445"
+      - "24445:24445/udp"
     volumes:
       - ./collect.ini:/etc/logana/collect.ini:ro
     ulimits:

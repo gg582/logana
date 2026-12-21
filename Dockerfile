@@ -65,7 +65,7 @@ ENV PORT=23345
 ENV LOGANA_CONFIG=/etc/logana/collect.ini
 ENV LOGANA_ENGINE_PORT=24445
 
-EXPOSE 23345
+EXPOSE 23345 24445/tcp 24445/udp
 
 RUN chmod +x /app/entrypoint.sh
 

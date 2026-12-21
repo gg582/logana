@@ -10,11 +10,12 @@ CWIST_ROOT ?= .deps/cwist
 CWIST_LIB  := $(CWIST_ROOT)/libcwist.a
 CWIST_CJSON := $(CWIST_ROOT)/lib/cjson/libcjson.a
 CWIST_URIPARSER := $(CWIST_ROOT)/lib/uriparser/build/liburiparser.a
+CWIST_LSQUIC := $(CWIST_ROOT)/build/lsquic/build/src/liblsquic/liblsquic.a
 CWIST_BORINGSSL_SSL := $(CWIST_ROOT)/lib/boringssl/build/libssl.a
 CWIST_BORINGSSL_CRYPTO := $(CWIST_ROOT)/lib/boringssl/build/libcrypto.a
 CWIST_STAMP := $(CWIST_ROOT)/.logana-cwist-$(CWIST_REF)-ready
 CWIST_SYSTEM_SQLITE ?= 0
-CWIST_MAKE_ARGS ?= $(if $(filter 1,$(CWIST_SYSTEM_SQLITE)),CWIST_DB=0,CWIST_DB=1 CWIST_SQLITE_FTS5=1) CWIST_HTTP3=0 CWIST_NATS=0 CWIST_PG=0 CWIST_MYSQL=0
+CWIST_MAKE_ARGS ?= $(if $(filter 1,$(CWIST_SYSTEM_SQLITE)),CWIST_DB=0,CWIST_DB=1 CWIST_SQLITE_FTS5=1) CWIST_HTTP3=1 CWIST_NATS=0 CWIST_PG=0 CWIST_MYSQL=0
 CWIST_SQLITE_STAMP := $(CWIST_ROOT)/.logana-cwist-sqlite-ready
 
 SRCDIRS  := . src src/core src/analysis src/analysis/pipeline src/analysis/strategy src/analysis/metrics src/render src/server src/storage src/utils
@@ -23,14 +24,15 @@ INCDIRS  := . include /usr/local/include /usr/local/include/cwist/vendor
 LIB_DEPS :=
 LINK_LIBS := $(shell pkg-config --libs cwist) -lexpat
 else
-INCDIRS  := . include lib/libttak/include $(CWIST_ROOT)/include $(CWIST_ROOT)/lib
+INCDIRS  := . include lib/libttak/include $(CWIST_ROOT)/include $(CWIST_ROOT)/lib $(CWIST_ROOT)/lib/sqlite3 $(CWIST_ROOT)/lib/boringssl/include
 LIB_DEPS := libttak cwist
-LINK_LIBS := $(CWIST_LIB) $(LIBTTAK) $(CWIST_CJSON) $(CWIST_URIPARSER) $(CWIST_BORINGSSL_SSL) $(CWIST_BORINGSSL_CRYPTO)
+LINK_LIBS := $(CWIST_LIB) $(LIBTTAK) $(CWIST_CJSON) $(CWIST_URIPARSER) $(CWIST_LSQUIC) $(CWIST_BORINGSSL_SSL) $(CWIST_BORINGSSL_CRYPTO)
 endif
 
 CFLAGS   ?= -O3 -std=c17 -Wall -Wextra -Wshadow -pthread -D_GNU_SOURCE -D_REENTRANT -fno-strict-aliasing
 CPPFLAGS += $(addprefix -I,$(INCDIRS))
-LDFLAGS  += -pthread -lm -lsqlite3 -lssl -lcrypto -ldl -lstdc++ -lz -lcurl -lnghttp2 -lexpat
+SQLITE_LDFLAGS := $(if $(filter 1,$(CWIST_SYSTEM_SQLITE)),-lsqlite3,)
+LDFLAGS  += -pthread -lm $(SQLITE_LDFLAGS) -lssl -lcrypto -ldl -lstdc++ -lz -lcurl -lnghttp2 -lexpat
 
 SRC      := $(sort $(foreach d,$(SRCDIRS),$(wildcard $(d)/*.c)))
 SRC      := $(filter-out ./sparse_guard.c,$(SRC))

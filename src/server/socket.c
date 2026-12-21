@@ -9,20 +9,62 @@
 #include <cwist/core/mem/alloc.h>
 #include <cwist/core/sstring/sstring.h>
 #include <cwist/net/http/http.h>
+#include <cwist/net/http/http3.h>
 #include <cwist/net/http/https.h>
 #include <cwist/net/http/query.h>
 
+#include <arpa/inet.h>
 #include <errno.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 static logana_engine_t *g_engine = NULL;
 static logana_stream_hub_t g_stream_hub;
 static logana_source_manager_t g_sources;
 static logana_tsdb_t g_tsdb;
+static cwist_http3_context *g_h3_ctx = NULL;
+static uint16_t g_h3_port = 0;
+
+typedef struct {
+    int udp_fd;
+    cwist_http3_context *ctx;
+} logana_h3_thread_args_t;
+
+static void logana_route_request(cwist_http_request *req, cwist_http_response *res);
+
+static void logana_http3_handler(void *user_ctx, cwist_http_request *req, cwist_http_response *res) {
+    (void)user_ctx;
+    if (!req || !res) return;
+    logana_route_request(req, res);
+}
+
+static void *logana_http3_thread_main(void *arg) {
+    logana_h3_thread_args_t *h3 = (logana_h3_thread_args_t *)arg;
+    cwist_http3_server_loop(h3->udp_fd, h3->ctx, logana_http3_handler, NULL);
+    return NULL;
+}
+
+static int logana_make_udp_socket(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(port);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
 
 static char *logana_cjson_to_string(cJSON *json);
 static void logana_set_response(cwist_http_response *res, cwist_http_status_t status, const char *content_type, const char *body);
@@ -306,6 +348,7 @@ static void logana_handle_schema_descriptor(cwist_http_request *req, cwist_http_
 
 static void logana_signal_handler(int signo) {
     if (g_engine) g_engine->shutting_down = true;
+    if (g_h3_ctx) __atomic_store_n(&g_h3_ctx->running, 0, __ATOMIC_RELEASE);
     (void)signo;
 }
 
@@ -675,6 +718,11 @@ static void logana_http_handler(int client_fd, void *arg) {
     }
 
     logana_route_request(req, res);
+    if (g_h3_port > 0) {
+        char alt_svc[64];
+        snprintf(alt_svc, sizeof(alt_svc), "h3=\":%u\"; ma=86400", g_h3_port);
+        cwist_http_header_add(&res->headers, "Alt-Svc", alt_svc);
+    }
 
     cwist_http_send_response(client_fd, res);
     cwist_http_response_destroy(res);
@@ -702,6 +750,11 @@ static void logana_https_handler(cwist_https_connection *conn, void *arg) {
         cwist_http_header_add(&res->headers, "Connection", "close");
         res->keep_alive = false;
         logana_route_request(req, res);
+        if (g_h3_port > 0) {
+            char alt_svc[64];
+            snprintf(alt_svc, sizeof(alt_svc), "h3=\":%u\"; ma=86400", g_h3_port);
+            cwist_http_header_add(&res->headers, "Alt-Svc", alt_svc);
+        }
         cwist_https_send_response(conn, res);
         cwist_http_response_destroy(res);
     }
@@ -737,6 +790,46 @@ int logana_server_run(logana_engine_t *engine, const logana_server_opts_t *opts)
 
     const char *tls_cert = getenv("LOGANA_TLS_CERT");
     const char *tls_key = getenv("LOGANA_TLS_KEY");
+
+    /* Start native HTTP/3 (QUIC via lsquic) listener unless explicitly disabled */
+    pthread_t h3_thread;
+    bool h3_started = false;
+    logana_h3_thread_args_t h3_args = {.udp_fd = -1, .ctx = NULL};
+    const char *h3_env = getenv("LOGANA_HTTP3");
+    if (!h3_env || strcmp(h3_env, "0") != 0) {
+        uint16_t h3_port = logana_env_port("LOGANA_HTTP3_PORT", opts->port);
+        int h3_fd = logana_make_udp_socket(h3_port);
+        if (h3_fd >= 0) {
+            cwist_http3_context *h3_ctx = NULL;
+            cwist_error_t herr;
+            if (tls_cert && *tls_cert && tls_key && *tls_key) {
+                herr = cwist_http3_init_context(&h3_ctx, tls_cert, tls_key);
+            } else {
+                herr = cwist_http3_init_context_ephemeral(&h3_ctx);
+            }
+            if (herr.error.err_i16 == 0 && h3_ctx) {
+                h3_args.udp_fd = h3_fd;
+                h3_args.ctx = h3_ctx;
+                g_h3_ctx = h3_ctx;
+                g_h3_port = h3_port;
+                if (pthread_create(&h3_thread, NULL, logana_http3_thread_main, &h3_args) == 0) {
+                    h3_started = true;
+                    fprintf(stderr, "[server] native HTTP/3 (QUIC/lsquic) enabled on udp :%u\n", h3_port);
+                } else {
+                    g_h3_ctx = NULL;
+                    g_h3_port = 0;
+                    cwist_http3_destroy_context(h3_ctx);
+                    close(h3_fd);
+                }
+            } else {
+                fprintf(stderr, "[server] HTTP/3 context init failed; continuing without HTTP/3\n");
+                close(h3_fd);
+            }
+        } else {
+            fprintf(stderr, "[server] failed to bind HTTP/3 UDP :%u (%s)\n", h3_port, strerror(errno));
+        }
+    }
+
     if (tls_cert && *tls_cert && tls_key && *tls_key) {
         cwist_https_context *tls_ctx = NULL;
         cwist_error_t terr = cwist_https_init_context(&tls_ctx, tls_cert, tls_key);
@@ -760,6 +853,15 @@ int logana_server_run(logana_engine_t *engine, const logana_server_opts_t *opts)
             .use_epoll = false,
         };
         cwist_http_server_loop(server_fd, &config, logana_http_handler, NULL);
+    }
+
+    if (h3_started && h3_args.ctx) {
+        __atomic_store_n(&h3_args.ctx->running, 0, __ATOMIC_RELEASE);
+        pthread_join(h3_thread, NULL);
+        cwist_http3_destroy_context(h3_args.ctx);
+        g_h3_ctx = NULL;
+        g_h3_port = 0;
+        if (h3_args.udp_fd >= 0) close(h3_args.udp_fd);
     }
 
     logana_sources_stop_all(&g_sources);
