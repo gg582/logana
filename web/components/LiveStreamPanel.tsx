@@ -663,7 +663,7 @@ export function LiveStreamPanel({
             type="button"
             className={`filter-chip ${useAsSource ? "is-active" : ""}`}
             onClick={() => onToggleUseAsSource(!useAsSource)}
-            title="Mirror incoming live stream events into the dashboard source so all lower charts, Explorer, schema, and clustering update over time"
+            title="Forward live stream events into Input Stream so heatmaps, charts, Explorer, schema, and clustering update over time"
           >
             <span
               className="live-pill-dot"
@@ -673,7 +673,9 @@ export function LiveStreamPanel({
                 opacity: useAsSource ? 1 : 0.45,
               }}
             />
-            {useAsSource ? `Source Sync: ON (${liveBufferedCount})` : "Use Stream as Source"}
+            {useAsSource
+              ? `Disconnect (${liveBufferedCount})`
+              : "Connect to Input Stream"}
           </button>
         )}
 

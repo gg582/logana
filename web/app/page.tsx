@@ -1900,6 +1900,16 @@ export default function Home() {
     setLiveBufferedCount(0);
   }, []);
 
+  const handleToggleLiveAsSource = useCallback((next: boolean) => {
+    setLiveAsSource(next);
+    if (next) {
+      setFilter(EMPTY_FILTER);
+    } else {
+      void submit(payload, { silent: true });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [payload]);
+
   const activePayload = liveAsSource ? livePayload : payload;
 
   const rawAnalytics: ParsedLogDataset = useMemo(() => parseLogStream(activePayload), [activePayload]);
@@ -2274,7 +2284,7 @@ export default function Home() {
                 <h2>Input stream</h2>
                 <p>
                   {liveAsSource
-                    ? `Mirrored live from Stream Hub (sliding window of up to ${MAX_LIVE_SOURCE_ROWS} events). All lower panels update over time.`
+                    ? `Forwarding live stream events (sliding window up to ${MAX_LIVE_SOURCE_ROWS} rows). Heatmaps, charts, Explorer, and clustering update over time.`
                     : "Paste newline-delimited JSON with nested objects, key-values, or plain text."}
                 </p>
               </div>
@@ -2282,42 +2292,103 @@ export default function Home() {
                 <button
                   type="button"
                   className="ghost-button"
-                  onClick={() => setLiveAsSource(false)}
+                  onClick={() => handleToggleLiveAsSource(false)}
                 >
-                  Switch to manual
+                  Disconnect
                 </button>
               )}
             </div>
-            <textarea
-              className={`textarea ${isDragging ? "is-dragging" : ""}`}
-              value={activePayload}
-              readOnly={liveAsSource}
-              placeholder={liveAsSource ? "Waiting for live stream events from Stream Hub…" : undefined}
-              onChange={(e) => {
-                if (!liveAsSource) setPayload(e.target.value);
-              }}
-              onDragOver={(e) => {
-                e.preventDefault();
-                setIsDragging(true);
-              }}
-              onDragLeave={() => setIsDragging(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setIsDragging(false);
-                const file = e.dataTransfer.files[0];
-                if (!file) return;
-                const reader = new FileReader();
-                reader.onload = (event) => {
-                  const text = event.target?.result as string;
-                  if (text) {
-                    setLiveAsSource(false);
-                    setPayload(text);
-                    submit(text);
-                  }
-                };
-                reader.readAsText(file);
-              }}
-            />
+            {liveAsSource ? (
+              <div
+                style={{
+                  minHeight: 168,
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 12,
+                  padding: "24px 20px",
+                  borderRadius: 16,
+                  border: "1px solid rgba(52, 211, 153, 0.35)",
+                  background: "rgba(16, 185, 129, 0.08)",
+                  textAlign: "center",
+                }}
+              >
+                <div
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 10,
+                    fontSize: "1.1rem",
+                    fontWeight: 700,
+                    color: "var(--sev-ok, #34d399)",
+                    letterSpacing: "0.01em",
+                  }}
+                >
+                  <span
+                    className="live-pill-dot"
+                    aria-hidden="true"
+                    style={{
+                      width: 10,
+                      height: 10,
+                      background: "var(--sev-ok, #34d399)",
+                      boxShadow: "0 0 10px rgba(52, 211, 153, 0.8)",
+                    }}
+                  />
+                  Connected to Live Stream
+                </div>
+                <div style={{ fontSize: "0.86rem", opacity: 0.82 }}>
+                  {liveBufferedCount > 0
+                    ? `Receiving live events (${liveBufferedCount} / ${MAX_LIVE_SOURCE_ROWS} buffered) — charts & heatmaps updating automatically`
+                    : "Waiting for incoming events from Live Stream Hub…"}
+                </div>
+                <div style={{ display: "flex", gap: 10, flexWrap: "wrap", justifyContent: "center" }}>
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    onClick={() => handleToggleLiveAsSource(false)}
+                  >
+                    Disconnect
+                  </button>
+                  {liveBufferedCount > 0 && (
+                    <button
+                      type="button"
+                      className="ghost-button"
+                      onClick={clearLiveBuffer}
+                    >
+                      Clear buffer
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <textarea
+                className={`textarea ${isDragging ? "is-dragging" : ""}`}
+                value={payload}
+                onChange={(e) => setPayload(e.target.value)}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDragging(true);
+                }}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setIsDragging(false);
+                  const file = e.dataTransfer.files[0];
+                  if (!file) return;
+                  const reader = new FileReader();
+                  reader.onload = (event) => {
+                    const text = event.target?.result as string;
+                    if (text) {
+                      setLiveAsSource(false);
+                      setPayload(text);
+                      submit(text);
+                    }
+                  };
+                  reader.readAsText(file);
+                }}
+              />
+            )}
             <div className="controls">
               <select className="select" value={algorithm} onChange={(e) => setAlgorithm(e.target.value)}>
                 <option value="auto">Auto (all algorithms)</option>
@@ -2519,7 +2590,7 @@ export default function Home() {
         </div>
         <LiveStreamPanel
           useAsSource={liveAsSource}
-          onToggleUseAsSource={setLiveAsSource}
+          onToggleUseAsSource={handleToggleLiveAsSource}
           liveBufferedCount={liveBufferedCount}
           onClearLiveBuffer={clearLiveBuffer}
           onLiveEvents={handleLiveEvents}
