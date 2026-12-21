@@ -790,6 +790,10 @@ int logana_server_run(logana_engine_t *engine, const logana_server_opts_t *opts)
 
     const char *tls_cert = getenv("LOGANA_TLS_CERT");
     const char *tls_key = getenv("LOGANA_TLS_KEY");
+    const char *h3_cert = getenv("LOGANA_HTTP3_CERT");
+    const char *h3_key = getenv("LOGANA_HTTP3_KEY");
+    if (!h3_cert || !*h3_cert) h3_cert = tls_cert;
+    if (!h3_key || !*h3_key) h3_key = tls_key;
 
     /* Start native HTTP/3 (QUIC via lsquic) listener unless explicitly disabled */
     pthread_t h3_thread;
@@ -802,8 +806,8 @@ int logana_server_run(logana_engine_t *engine, const logana_server_opts_t *opts)
         if (h3_fd >= 0) {
             cwist_http3_context *h3_ctx = NULL;
             cwist_error_t herr;
-            if (tls_cert && *tls_cert && tls_key && *tls_key) {
-                herr = cwist_http3_init_context(&h3_ctx, tls_cert, tls_key);
+            if (h3_cert && *h3_cert && h3_key && *h3_key) {
+                herr = cwist_http3_init_context(&h3_ctx, h3_cert, h3_key);
             } else {
                 herr = cwist_http3_init_context_ephemeral(&h3_ctx);
             }
