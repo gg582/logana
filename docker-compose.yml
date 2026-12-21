@@ -3,9 +3,11 @@ services:
     build:
       context: .
     ports:
-      - "23345:23345"
-      - "24445:24445"
-      - "24445:24445/udp"
+      - "127.0.0.1:23345:23345"
+      - "127.0.0.1:24445:24445"
+      - "127.0.0.1:24445:24445/udp"
+    mem_limit: 1g
+    cpus: "2.0"
     volumes:
       - ./collect.ini:/etc/logana/collect.ini:ro
     ulimits:

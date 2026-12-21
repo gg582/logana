@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
@@ -91,6 +92,117 @@ static void ingest_text_lines(logana_source_entry_t *e, logana_transport_t tr,
     }
 }
 
+static bool is_private_or_reserved_ipv4(uint32_t ip_be) {
+    uint32_t ip = ntohl(ip_be);
+    uint8_t a = (uint8_t)(ip >> 24);
+    uint8_t b = (uint8_t)((ip >> 16) & 0xFFu);
+    if (a == 0 || a == 10 || a == 127) return true;
+    if (a == 100 && (b >= 64 && b <= 127)) return true;       /* CGNAT 100.64.0.0/10 */
+    if (a == 169 && b == 254) return true;                    /* Link-local / cloud metadata */
+    if (a == 172 && (b >= 16 && b <= 31)) return true;        /* RFC1918 */
+    if (a == 192 && b == 168) return true;                    /* RFC1918 */
+    if (a >= 224) return true;                                /* Multicast / reserved */
+    return false;
+}
+
+static bool is_private_or_reserved_ipv6(const struct in6_addr *addr) {
+    if (IN6_IS_ADDR_UNSPECIFIED(addr) || IN6_IS_ADDR_LOOPBACK(addr) ||
+        IN6_IS_ADDR_LINKLOCAL(addr) || IN6_IS_ADDR_SITELOCAL(addr) ||
+        IN6_IS_ADDR_MULTICAST(addr)) {
+        return true;
+    }
+    if ((addr->s6_addr[0] & 0xFEu) == 0xFCu) return true;     /* fc00::/7 ULA */
+    if (IN6_IS_ADDR_V4MAPPED(addr)) {
+        uint32_t v4 = 0;
+        memcpy(&v4, addr->s6_addr + 12, sizeof(v4));
+        return is_private_or_reserved_ipv4(v4);
+    }
+    return false;
+}
+
+static bool extract_url_host(const char *url, char *host, size_t host_cap) {
+    const char *p = strstr(url, "://");
+    if (!p) return false;
+    p += 3;
+    const char *end = p;
+    while (*end && *end != '/' && *end != '?' && *end != '#') end++;
+    const char *at = memchr(p, '@', (size_t)(end - p));
+    if (at) p = at + 1;
+    if (p >= end) return false;
+
+    if (*p == '[') {
+        const char *rb = memchr(p + 1, ']', (size_t)(end - p - 1));
+        if (!rb) return false;
+        size_t len = (size_t)(rb - (p + 1));
+        if (len == 0 || len >= host_cap) return false;
+        memcpy(host, p + 1, len);
+        host[len] = '\0';
+        return true;
+    }
+
+    const char *colon = memchr(p, ':', (size_t)(end - p));
+    size_t len = colon ? (size_t)(colon - p) : (size_t)(end - p);
+    if (len == 0 || len >= host_cap) return false;
+    memcpy(host, p, len);
+    host[len] = '\0';
+    return true;
+}
+
+static bool ssrf_validate_url(const char *url, char *err_buf, size_t err_cap) {
+    const char *allow_priv = getenv("LOGANA_ALLOW_PRIVATE_SOURCES");
+    if (allow_priv && strcmp(allow_priv, "1") == 0) return true;
+
+    char host[256];
+    if (!extract_url_host(url, host, sizeof(host))) {
+        if (err_buf) snprintf(err_buf, err_cap, "invalid source URL host");
+        return false;
+    }
+
+    /* Block obvious local hostnames before DNS lookup */
+    size_t hlen = strlen(host);
+    if (strcasecmp(host, "localhost") == 0 ||
+        (hlen > 10 && strcasecmp(host + hlen - 10, ".localhost") == 0) ||
+        (hlen > 6 && strcasecmp(host + hlen - 6, ".local") == 0) ||
+        (hlen > 9 && strcasecmp(host + hlen - 9, ".internal") == 0)) {
+        if (err_buf) snprintf(err_buf, err_cap, "blocked local/internal hostname (SSRF protection)");
+        return false;
+    }
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) {
+        if (err_buf) snprintf(err_buf, err_cap, "could not resolve target host");
+        return false;
+    }
+
+    bool allowed = true;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        if (ai->ai_family == AF_INET) {
+            const struct sockaddr_in *s4 = (const struct sockaddr_in *)ai->ai_addr;
+            if (is_private_or_reserved_ipv4(s4->sin_addr.s_addr)) {
+                allowed = false;
+                break;
+            }
+        } else if (ai->ai_family == AF_INET6) {
+            const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)ai->ai_addr;
+            if (is_private_or_reserved_ipv6(&s6->sin6_addr)) {
+                allowed = false;
+                break;
+            }
+        }
+    }
+    freeaddrinfo(res);
+
+    if (!allowed) {
+        if (err_buf) snprintf(err_buf, err_cap, "blocked private/loopback/reserved IP (SSRF protection)");
+        return false;
+    }
+    return true;
+}
+
 static bool parse_host_port(const char *url_after_scheme, char *host, size_t host_cap, char *port, size_t port_cap) {
     if (!url_after_scheme || !*url_after_scheme) return false;
     const char *end = strchr(url_after_scheme, '/');
@@ -147,8 +259,7 @@ static void *http_pull_worker(void *arg) {
     }
 
     curl_easy_setopt(curl, CURLOPT_URL, e->url);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "logana-puller/1.0");
@@ -495,6 +606,10 @@ uint64_t logana_sources_add(logana_source_manager_t *mgr,
         return 0;
     }
 
+    if (!ssrf_validate_url(url, err_buf, err_cap)) {
+        return 0;
+    }
+
     if (interval_ms == 0) interval_ms = 1000u;
     if (interval_ms < 100u) interval_ms = 100u;
 
@@ -611,6 +726,7 @@ int logana_sources_send(logana_source_manager_t *mgr, uint64_t id,
         struct curl_slist *hdrs = NULL;
         hdrs = curl_slist_append(hdrs, is_binary ? "Content-Type: application/x-protobuf" : "Content-Type: text/plain");
         curl_easy_setopt(curl, CURLOPT_URL, url);
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
         curl_easy_setopt(curl, CURLOPT_POST, 1L);
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, data);
