@@ -30,6 +30,7 @@ ARG SKIP_CWIST_REBUILD=0
 RUN if [ "$SKIP_CWIST_REBUILD" = "1" ] && [ -x bin/logana-engine ]; then \
       echo "Reusing prebuilt bin/logana-engine and .deps/cwist"; \
     else \
+      rm -rf obj bin/logana-engine && \
       make -C lib/libttak clean && \
       ([ ! -d .deps/cwist ] || make -C .deps/cwist clean) && \
       make; \
