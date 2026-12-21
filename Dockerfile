@@ -26,14 +26,6 @@ RUN apt-get update \
 
 COPY . .
 
-# Force every compilation to use AddressSanitizer so *all* libraries are instrumented
-RUN mv /usr/bin/gcc /usr/bin/gcc.real && \
-    echo '#!/bin/sh\nexec /usr/bin/gcc.real -fsanitize=address -g -O1 "$@"' > /usr/bin/gcc && \
-    chmod +x /usr/bin/gcc
-RUN mv /usr/bin/g++ /usr/bin/g++.real && \
-    echo '#!/bin/sh\nexec /usr/bin/g++.real -fsanitize=address -g -O1 "$@"' > /usr/bin/g++ && \
-    chmod +x /usr/bin/g++
-
 RUN make -C lib/libttak clean
 RUN [ ! -d .deps/cwist ] || make -C .deps/cwist clean
 RUN make
@@ -51,7 +43,6 @@ RUN apt-get update \
        libcurl4t64 \
        libexpat1 \
        libnghttp2-14 \
-       libasan8 \
        nodejs \
        sqlite3 \
        gdb \

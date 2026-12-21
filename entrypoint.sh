@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-export ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:print_legend=1
-
 # Restart engine automatically if it crashes (watchdog loop)
 while true; do
   /app/bin/logana-engine &
